@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.4 — 2026-12-03
+
+### Added
+
+- `GraphDataset(..., compact=True)` keeps the features of the block-start rows only, the only
+  rows a sample reads. Samples, scalers and targets are unchanged bit for bit, and the feature
+  memory is divided by `out_channels` (by 96 for daily blocks of 15 minutes). `X`, `X_node` and
+  `X_scaled` are then not kept, so the ALE of `graphtoolbox.interpretability` needs the default
+  `compact=False`, and `dataframe` keeps only the node, date and target columns.
+- `DataClass` accepts two DataFrames in place of the two file paths. The frames are not
+  modified, and their float32 columns are not read back as float64 through a file.
+
+### Changed
+
+- `DataClass` and its helpers make fewer copies of the data. `extract_dataframe` copied the
+  whole frame before filtering it and again in `reset_index`; `extract_dummies` made three copies
+  (it takes `inplace=True` for frames the caller owns); the float32 conversion copied each split
+  through `select_dtypes`; `GraphDataset` copied its split twice even when every node was kept.
+  Outputs are unchanged. On two years of regional load at 15 minutes (1.3 million rows, 172
+  variables), the memory allocated while building the datasets goes from 4.5 GB to 2.0 GB.
+
 ## 0.3.3 — 2026-11-19
 
 ### Added
