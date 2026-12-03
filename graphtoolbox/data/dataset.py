@@ -116,7 +116,13 @@ class DataClass:
         
         col0 = kwargs.get('col0', False)
         csv = kwargs.get('csv', True)
-        if col0:
+        if isinstance(path_train, pd.DataFrame) or isinstance(path_test, pd.DataFrame):
+            # Frames already in memory: no file round trip, which also kept float32 columns
+            # from being read back as float64. The frames are not modified.
+            assert isinstance(path_train, pd.DataFrame) and isinstance(path_test, pd.DataFrame), \
+                "path_train and path_test must both be paths or both be DataFrames."
+            self.df_train_original, self.df_test_original = path_train, path_test
+        elif col0:
             if csv:
                 self.df_train_original = pd.read_csv(path_train, index_col=0)
                 self.df_test_original = pd.read_csv(path_test, index_col=0)
@@ -204,10 +210,9 @@ class DataClass:
         df_val_ = extract_dataframe(self.df_train_original, day_inf=self.day_inf_val, day_sup=self.day_sup_val)
         df_test_ = extract_dataframe(self.df_test_original, day_inf=self.day_inf_test, day_sup=self.day_sup_test)
 
-        for i, node_name in enumerate(self.nodes):
-            df_train_.loc[df_train_[self.node_var] == node_name, f'{self.node_var}Int'] = i
-            df_val_.loc[df_val_[self.node_var] == node_name, f'{self.node_var}Int'] = i
-            df_test_.loc[df_test_[self.node_var] == node_name, f'{self.node_var}Int'] = i
+        node_int = {node_name: float(i) for i, node_name in enumerate(self.nodes)}
+        for df_ in (df_train_, df_val_, df_test_):
+            df_[f'{self.node_var}Int'] = df_[self.node_var].map(node_int)
 
         get_dummies = kwargs.get('get_dummies', True)
         dummies = None
@@ -215,9 +220,10 @@ class DataClass:
             dummies = self.data_kwargs['dummies']
         self.dummies = dummies
         if self.dummies is not None:
-            self.df_train = extract_dummies(df_train_, self.dummies)
-            self.df_val = extract_dummies(df_val_, self.dummies)
-            self.df_test = extract_dummies(df_test_, self.dummies)
+            # The splits are DataClass's own copies: the dummies are added to them in place.
+            self.df_train = extract_dummies(df_train_, self.dummies, inplace=True)
+            self.df_val = extract_dummies(df_val_, self.dummies, inplace=True)
+            self.df_test = extract_dummies(df_test_, self.dummies, inplace=True)
         else:
             self.df_train = df_train_
             self.df_val = df_val_
@@ -225,8 +231,11 @@ class DataClass:
             
         for df_attr in ["df_train", "df_val", "df_test"]:
             df = getattr(self, df_attr)
-            num_cols = df.select_dtypes(include=["number", "bool"]).columns
-            df[num_cols] = df[num_cols].astype("float32")
+            # Column by column, and only the columns not yet in float32: select_dtypes and a
+            # multi-column assignment each copied the whole split.
+            for c, t in df.dtypes.items():
+                if (pd.api.types.is_numeric_dtype(t) or pd.api.types.is_bool_dtype(t)) and t != np.float32:
+                    df[c] = df[c].astype("float32")
             setattr(self, df_attr, df)
                         
 class GraphDataset:
@@ -263,6 +272,12 @@ class GraphDataset:
         - ``graph_folder`` (str): path to saved adjacency matrices.
         - ``adj_matrix`` (str): graph construction algorithm (default: `'space'`).
         - ``get_dummies`` (bool): whether to expand categorical dummy variables.
+        - ``compact`` (bool, default False): keep the features of the block-start rows only,
+          the only rows a sample reads (``x`` of sample ``b`` is row ``b * out_channels``).
+          The samples, scalers and targets are unchanged bit for bit, while the feature
+          memory is divided by ``out_channels``. ``X``, ``X_node`` and ``X_scaled`` are then
+          not kept (the ALE of ``graphtoolbox.interpretability`` needs ``compact=False``),
+          and ``dataframe`` keeps only the node, date and target columns.
 
     Attributes
     ----------
@@ -328,7 +343,11 @@ class GraphDataset:
         self.adj_matrix = kwargs.get('adj_matrix', self.dataset_kwargs.get('adj_matrix', 'space'))
         self.dataframe = getattr(self.data, f'df_{period}')
         self.nodes = np.sort(kwargs.get('nodes', self.dataframe[self.data.node_var].unique()))
-        self.dataframe = self.dataframe[self.dataframe[self.data.node_var].isin(self.nodes)].reset_index(drop=True)
+        keep = self.dataframe[self.data.node_var].isin(self.nodes)
+        if not (keep.all() and isinstance(self.dataframe.index, pd.RangeIndex)
+                and self.dataframe.index.start == 0 and self.dataframe.index.step == 1):
+            # Filtering then reset_index copied the frame twice even when every node was kept.
+            self.dataframe = self.dataframe[keep].reset_index(drop=True)
 
         self.features_base = [f for f in self.dataset_kwargs['features_base'] if f not in self.data_kwargs['dummies']]
         if kwargs.get('get_dummies', True):
@@ -342,9 +361,14 @@ class GraphDataset:
         self.scalers_target = scalers_target
 
         self.out_channels = out_channels
+        self.compact = bool(kwargs.get('compact', False))
 
         self._init_nodes()
         self._init_data()
+        if self.compact:
+            keep = [c for c in (self.data.node_var, f'{self.data.node_var}Int', 'date', self.target_base)
+                    if c in self.dataframe.columns]
+            self.dataframe = self.dataframe[keep]
 
     def _init_nodes(self):
         """Initialize node count (`num_nodes`) based on the unique node identifiers."""
@@ -380,11 +404,54 @@ class GraphDataset:
             if feat == self.target_base:
                 warnings.warn(colorama.Fore.RED + f"Data-leakage: {feat} is also the target!" + colorama.Style.RESET_ALL)
 
-        self.X = self.dataframe[self.features].to_numpy()
         self.num_node_features = len(self.features)
+        if self.compact:
+            self._set_features_compact()
+            return
+        self.X = self.dataframe[self.features].to_numpy()
         self.X_node = self._get_nodewise(self.features)
         self._init_feat_scalers()
         self._normalize_features()
+
+    def _set_features_compact(self):
+        """
+        Features of the block-start rows only (``compact=True``).
+
+        For each node, the rows are those of ``_get_nodewise`` (padded with NaN to the
+        longest node) taken every ``out_channels`` rows over the full blocks; the scalers
+        are fitted on all the rows of the node, as in the full mode, and applied row by row,
+        so the scaled values are the same.
+        """
+        H = self.out_channels
+        by_node = self.dataframe.groupby(self.data.node_var, sort=False).indices
+        lengths = {node: len(by_node.get(node, [])) for node in self.nodes}
+        n_blocks = max(lengths.values()) // H if H > 0 else 0
+        fit = self.period == 'train' and self.scalers_feat is None
+        if fit:
+            self.scalers_feat = {}
+        else:
+            assert self.scalers_feat is not None, 'Feature scaler not set!'
+        F = len(self.features)
+        starts = np.full((len(self.nodes), n_blocks, F), np.nan, dtype=np.float32)
+        scaled = np.full((len(self.nodes), n_blocks, F), np.nan, dtype=np.float32)
+        mask = np.zeros((len(self.nodes), n_blocks), dtype=bool)
+        for i, node in enumerate(self.nodes):
+            rows = by_node.get(node, np.array([], dtype=int))
+            if fit:                                  # the node's rows only, never the whole frame
+                values = self.dataframe.take(rows)[self.features].to_numpy()
+                self.scalers_feat[node] = MinMaxScaler().fit(values[~np.isnan(values).any(axis=1)])
+                del values
+            first = rows[0:n_blocks * H:H]
+            starts[i, :len(first)] = self.dataframe.take(first)[self.features].to_numpy()
+            ok = ~np.isnan(starts[i]).any(axis=1)
+            mask[i] = ok
+            if ok.any():
+                scaled[i, ok] = torch.tensor(self.scalers_feat[node].transform(starts[i, ok]),
+                                             dtype=torch.float32).numpy()
+        self.X = self.X_node = self.X_scaled = None
+        self.X_node_starts = torch.from_numpy(starts)
+        self.X_scaled_starts = torch.from_numpy(scaled)
+        self.mask_X = torch.from_numpy(mask)
 
     def _set_target(self, target: str):
         """
@@ -592,8 +659,13 @@ class GraphDataset:
             - same behavior as original.
         """
 
-        T = self.X_scaled.shape[1]
-        X_all = self.X_scaled
+        if self.compact:
+            # Sample b reads row b * out_channels, stored at position b.
+            T = self.X_scaled_starts.shape[1] * self.out_channels
+            X_all = self.X_scaled_starts
+        else:
+            T = self.X_scaled.shape[1]
+            X_all = self.X_scaled
         Y_scaled = self.Y_scaled
         Y_raw = self.Y_node
         edge_index, edge_weight = self.edge_index, self.edge_weight
@@ -633,7 +705,7 @@ class GraphDataset:
         for t in range(0, max_start + 1, self.out_channels):
             start, end = t, t + self.out_channels  # always full horizon
 
-            x_t = X_all[:, start]            # [N, F]
+            x_t = X_all[:, start // self.out_channels] if self.compact else X_all[:, start]  # [N, F]
             y_t = Y_scaled[:, start:end]     # [N, out_channels]
             y_raw_t = Y_raw[:, start:end]
 
