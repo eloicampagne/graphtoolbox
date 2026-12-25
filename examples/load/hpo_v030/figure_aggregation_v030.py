@@ -3,7 +3,8 @@
 Reads ./load_sweep_v030.npz, reruns the top-level MLpol of the paper (GraphToolbox
 Aggregation, one-day blocks) to recover its weights, and writes a PDF.
 
-Usage: python figure_aggregation_v030.py [OUTPUT.pdf]
+Usage: python figure_aggregation_v030.py [--wide] [OUTPUT.pdf]
+--wide sets the two panels side by side, for the single-column preprint.
 """
 import os
 import sys
@@ -18,7 +19,9 @@ from operator_colors import operator_color
 from graphtoolbox.aggregation import Aggregation
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.expanduser(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "figures", "aggregation_v030.pdf"))
+WIDE = "--wide" in sys.argv
+args = [a for a in sys.argv[1:] if a != "--wide"]
+OUT = os.path.expanduser(args[0] if args else os.path.join(HERE, "figures", "aggregation_wide_v030.pdf" if WIDE else "aggregation_v030.pdf"))
 os.makedirs(os.path.dirname(OUT) or ".", exist_ok=True)
 OTHER, INK, MUTED, GRID = "#c3c2b7", "#0b0b0b", "#52514e", "#e4e3df"
 plt.rcParams.update({
@@ -43,7 +46,10 @@ top = order[:5]
 rmse = lambda p: np.sqrt(np.mean((p - y) ** 2))
 best = min(range(len(ops)), key=lambda i: rmse(X[:, i]))
 
-fig, (a, b) = plt.subplots(2, 1, figsize=(3.45, 3.5), sharex=True, gridspec_kw={"height_ratios": [1.3, 1]})
+if WIDE:
+    fig, (a, b) = plt.subplots(1, 2, figsize=(6.3, 2.2), gridspec_kw={"wspace": 0.28})
+else:
+    fig, (a, b) = plt.subplots(2, 1, figsize=(3.45, 3.5), sharex=True, gridspec_kw={"height_ratios": [1.3, 1]})
 stack = [W[:, i] for i in top] + [W[:, order[5:]].sum(axis=1)]
 labels = [ops[i] for i in top] + [f"{len(ops) - 5} other operators"]
 a.stackplot(days, stack, colors=[operator_color(ops[i]) for i in top] + [OTHER], labels=labels, edgecolor="white", linewidth=0.25)
@@ -63,9 +69,9 @@ b.set_ylabel("(b) RMSE since 1 Jan. (MW)")
 # The first days, forecast from uniform weights around the New Year holidays, are clipped.
 b.set_ylim(650, 1250)
 b.legend(frameon=False, loc="upper right", handlelength=1.6, handletextpad=0.4)
-b.xaxis.set_major_formatter(matplotlib.dates.DateFormatter("%b"))
-b.xaxis.set_major_locator(matplotlib.dates.MonthLocator(bymonth=[1, 3, 5, 7, 9, 11]))
 for ax in (a, b):
+    ax.xaxis.set_major_formatter(matplotlib.dates.DateFormatter("%b"))
+    ax.xaxis.set_major_locator(matplotlib.dates.MonthLocator(bymonth=[1, 3, 5, 7, 9, 11]))
     ax.yaxis.grid(True, color=GRID, lw=0.5)
     ax.set_axisbelow(True)
     ax.set_xlim(days[0], days[-1])

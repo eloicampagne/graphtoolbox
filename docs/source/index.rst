@@ -1,25 +1,15 @@
 GraphToolbox
 ============
 
-.. raw:: html
+GraphToolbox is a Python framework on PyTorch Geometric for forecasting time series observed
+on the nodes of a graph, such as regional electricity load. One configuration-driven pipeline
+covers graph construction, the choice among the convolution operators of PyTorch Geometric,
+training, reconciliation, expert aggregation, significance testing and interpretability, so that
+a benchmark changes one choice at a time.
 
-   <div class="gt-hero">
-     <div>
-       <p class="gt-hero-title">Graph neural network forecasting, one configuration at a time</p>
-       <p class="gt-hero-text">GraphToolbox is a Python framework on PyTorch Geometric for forecasting
-       time series observed on the nodes of a graph, such as regional electricity load. One
-       configuration-driven pipeline covers graph construction, the choice among the convolution
-       operators of PyTorch Geometric, training, reconciliation, expert aggregation, significance
-       testing and interpretability, so that a benchmark changes one choice at a time.</p>
-       <div class="gt-hero-actions">
-         <a class="gt-btn" href="#installation">Install</a>
-         <a class="gt-btn" href="#usage">Quickstart</a>
-         <a class="gt-btn" href="_autosummary/graphtoolbox.html">API reference</a>
-         <a class="gt-btn gt-btn-brown" href="https://github.com/EDF-Lab/GraphToolbox">GitHub</a>
-         <a class="gt-btn gt-btn-brown" href="https://eloicampagne.fr">eloicampagne.fr</a>
-       </div>
-     </div>
-   </div>
+Start with the :ref:`installation <installation>`, the :ref:`quickstart <usage>` or the
+:doc:`API reference <_autosummary/graphtoolbox>`. The code is on
+`GitHub <https://github.com/EDF-Lab/GraphToolbox>`_.
 
 How it works
 ------------
@@ -36,70 +26,43 @@ How it works
 Features
 --------
 
-.. grid:: 1 2 2 2
-   :gutter: 3
+:doc:`Data and graphs <_autosummary/graphtoolbox.data>`
+   ``DataClass`` and ``GraphDataset`` build lagged, scaled node samples with train,
+   validation and test splits. ``GraphBuilder`` derives the adjacency from coordinates or
+   from the series (spatial distance, correlation, precision, GL3SR, dynamic time warping),
+   any precomputed adjacency is loaded by name, and a graph can be selected on validation error.
 
-   .. grid-item-card:: Data and graphs
-      :link: _autosummary/graphtoolbox.data
-      :link-type: doc
+:doc:`Models <_autosummary/graphtoolbox.models>`
+   ``myGNN`` runs 53 of the 65 convolutions of PyTorch Geometric through one adapter,
+   ``TemporalGNN`` the recurrent cells of PyTorch Geometric Temporal, and
+   ``AdditiveGraphModel`` an additive graph network whose forecast splits into
+   feature-group contributions.
 
-      ``DataClass`` and ``GraphDataset`` build lagged, scaled node samples with train,
-      validation and test splits. ``GraphBuilder`` derives the adjacency from coordinates or
-      from the series (spatial distance, correlation, precision, GL3SR, dynamic time warping),
-      any precomputed adjacency is loaded by name, and a graph can be selected on validation error.
+:doc:`Training <_autosummary/graphtoolbox.training>`
+   ``Trainer`` handles early stopping, forecasting metrics and MinT reconciliation,
+   ``Optimizer`` runs Optuna searches over the model and the graph, ``RollingTrainer``
+   refits on rolling windows or updates a trained model every day, and
+   ``OnlineForecaster`` forecasts a data stream block by block.
 
-   .. grid-item-card:: Models
-      :link: _autosummary/graphtoolbox.models
-      :link-type: doc
+:doc:`Reconciliation <_autosummary/graphtoolbox.training.reconciliation>`
+   MinT makes the node forecasts sum to a forecast of their total, fitted by the framework
+   or supplied by the user, with a diagonal or a shrunk full error covariance.
 
-      ``myGNN`` runs 53 of the 65 convolutions of PyTorch Geometric through one adapter,
-      ``TemporalGNN`` the recurrent cells of PyTorch Geometric Temporal, and
-      ``AdditiveGraphModel`` an additive graph network whose forecast splits into
-      feature-group contributions.
+:doc:`Expert aggregation <_autosummary/graphtoolbox.aggregation>`
+   Online aggregation (MLpol, EWA, BOA) across architectures or seeds, on the total or
+   node by node, following the rules of the ``opera`` package.
 
-   .. grid-item-card:: Training
-      :link: _autosummary/graphtoolbox.training
-      :link-type: doc
+:doc:`Evaluation <_autosummary/graphtoolbox.evaluation>`
+   Diebold-Mariano tests with Holm correction, moving-block bootstrap and Model Confidence
+   Set, computed on cached forecasts.
 
-      ``Trainer`` handles early stopping, forecasting metrics and MinT reconciliation,
-      ``Optimizer`` runs Optuna searches over the model and the graph, ``RollingTrainer``
-      refits on rolling windows or updates a trained model every day, and
-      ``OnlineForecaster`` forecasts a data stream block by block.
+:doc:`Interpretability <_autosummary/graphtoolbox.interpretability>`
+   Attention matched to edges, occlusion influence, accumulated local effects, and maps of
+   edge attributions.
 
-   .. grid-item-card:: Reconciliation
-      :link: _autosummary/graphtoolbox.training.reconciliation
-      :link-type: doc
-
-      MinT makes the node forecasts sum to a forecast of their total, fitted by the framework
-      or supplied by the user, with a diagonal or a shrunk full error covariance.
-
-   .. grid-item-card:: Expert aggregation
-      :link: _autosummary/graphtoolbox.aggregation
-      :link-type: doc
-
-      Online aggregation (MLpol, EWA, BOA) across architectures or seeds, on the total or
-      node by node, following the rules of the ``opera`` package.
-
-   .. grid-item-card:: Evaluation
-      :link: _autosummary/graphtoolbox.evaluation
-      :link-type: doc
-
-      Diebold-Mariano tests with Holm correction, moving-block bootstrap and Model Confidence
-      Set, computed on cached forecasts.
-
-   .. grid-item-card:: Interpretability
-      :link: _autosummary/graphtoolbox.interpretability
-      :link-type: doc
-
-      Attention matched to edges, occlusion influence, accumulated local effects, and maps of
-      edge attributions.
-
-   .. grid-item-card:: Baselines
-      :link: _autosummary/graphtoolbox.models.baseline
-      :link-type: doc
-
-      Reusable references for comparison: ARIMA-X, GAM fitted per forecast slot, an LSTM with
-      covariates, XGBoost, Chronos-Bolt and Chronos-2.
+:doc:`Baselines <_autosummary/graphtoolbox.models.baseline>`
+   Reusable references for comparison: ARIMA-X, GAM fitted per forecast slot, an LSTM with
+   covariates, XGBoost, Chronos-Bolt and Chronos-2.
 
 Examples from the paper
 -----------------------
@@ -162,6 +125,8 @@ The figures below come from the benchmark on French regional load and net-load o
          Contributions of the feature groups of an ``AdditiveGraphModel`` to the national
          net-load forecast during 4 to 10 February 2019. They sum to the forecast minus a
          constant baseline.
+
+.. _installation:
 
 Installation
 ------------
@@ -266,6 +231,8 @@ Installing ``torch-cluster``, ``torch-sparse``, and ``torch-spline-conv`` unlock
 
 If you spot a missing convolution, find an incompatibility, or want to help extend support, contributions are warmly welcomed. Feel free to open an issue or submit a PR.
 
+.. _usage:
+
 Usage
 -----
 
@@ -298,9 +265,7 @@ national XGBoost forecast:
                     data_kwargs=data_kwargs, folder_config=".")
    common = dict(data=data, dataset_kwargs=dataset_kwargs, out_channels=48,
                  graph_folder="../graph_representations")
-   train = GraphDataset(period="train", **common)
-   scalers = dict(scalers_feat=train.scalers_feat, scalers_target=train.scalers_target)
-   val, test = (GraphDataset(period=p, **scalers, **common) for p in ("val", "test"))
+   train, val, test = GraphDataset.from_splits(**common)   # scalers fitted on the training split
 
    model = myGNN(in_channels=train.num_node_features, num_layers=2, hidden_channels=64,
                  out_channels=48, conv_class=GATv2Conv)   # any PyG convolution

@@ -1,10 +1,15 @@
 import copy
+import hashlib
+import json
 import re
+import tempfile
+import time
+import warnings
 from inspect import signature
 from graphtoolbox.data.dataset import GraphDataset
 import graphtoolbox.training.metrics as _metrics
 from graphtoolbox.utils.helper_functions import *
-from graphtoolbox.utils.reproducibility import set_seed, loader_generator
+from graphtoolbox.utils.reproducibility import dataset_fingerprints, environment, loader_generator, peak_memory_mb, plain, set_seed, write_json
 from graphtoolbox.utils.visualizations import *
 import numpy as np
 import os
@@ -105,6 +110,54 @@ class EarlyStopping:
             if self.counter >= self.patience:
                 self.early_stop = True
 
+def _checkpoint_file(directory: str) -> Optional[str]:
+    """Weights file of a checkpoint folder, or None."""
+    if not os.path.isdir(directory):
+        return None
+    files = sorted(f for f in os.listdir(directory) if f.endswith('.params'))
+    return os.path.join(directory, files[-1]) if files else None
+
+
+def _clear_checkpoints(directory: str) -> None:
+    """Remove the weights files of a folder; other files are left alone."""
+    for f in os.listdir(directory):
+        if f.endswith('.params'):
+            os.remove(os.path.join(directory, f))
+
+
+def _settings_file(directory: str) -> str:
+    """File, next to the checkpoint folder, that holds the settings of its training."""
+    return os.path.normpath(directory) + '.json'
+
+
+def _read_settings(directory: str) -> Tuple[Optional[Dict], Optional[Dict]]:
+    """Settings and environment of the training of a checkpoint, None when not recorded."""
+    try:
+        with open(_settings_file(directory)) as f:
+            settings = json.load(f)
+    except (OSError, ValueError):
+        return None, None
+    settings.pop('cost', None)
+    return settings, settings.pop('environment', None)
+
+
+def _read_cost(directory: str) -> Dict:
+    """Cost of the training of a checkpoint, empty when not recorded."""
+    try:
+        with open(_settings_file(directory)) as f:
+            return json.load(f).get('cost', {})
+    except (OSError, ValueError):
+        return {}
+
+
+def _unverified(known: Optional[Dict], settings: Dict) -> Optional[str]:
+    """Why a checkpoint cannot be tied to the current graph and data, or None when it is."""
+    if known is None or 'fingerprints' not in known:
+        return "does not record the fingerprints of its graph and data (interrupted training, or written before GraphToolbox 0.3.5)"
+    changed = [k for k, v in settings['fingerprints'].items() if known['fingerprints'].get(k) != v]
+    return f"was trained with other values of the {' and the '.join(changed)}" if changed else None
+
+
 class Trainer:
     """
     Train, validate, and evaluate a graph neural network model on temporal graph datasets.
@@ -167,6 +220,13 @@ class Trainer:
     ----------
     is_trained : bool
         Whether the model has been trained.
+    cost : dict
+        Set by ``train`` and stored with the checkpoint: ``parameters``, ``epochs`` run,
+        ``training_seconds`` (validation included), ``seconds_per_epoch``,
+        ``inference_ms`` (one forecast of all nodes, reconciliation included) and
+        ``peak_memory_mb`` (see ``graphtoolbox.utils.reproducibility.peak_memory_mb``).
+        For a reloaded checkpoint, the values are those of its training, except
+        ``inference_ms``, measured again.
     train_loader, val_loader, test_loader : PyGDataLoader
         Dataloaders for training, validation, and test.
     saving_directory : str
@@ -209,6 +269,8 @@ class Trainer:
         # order, dropout and the internal fits below, not the initial weights:
         # call set_seed() before building the model for those.
         self.seed = kwargs.get('seed', None)
+        # Read before set_seed below: the seed with which the weights were drawn.
+        self.init_seed = getattr(model, 'init_seed', torch.initial_seed())
         if self.seed is not None:
             set_seed(self.seed, deterministic=kwargs.get('deterministic', False))
 
@@ -275,8 +337,20 @@ class Trainer:
             When only a shorter checkpoint is found (e.g. 100 epochs exist
             but 200 are requested), training resumes from that checkpoint
             for the remaining epochs without restarting from scratch.
+            The settings of a training (learning rate, loss, seed, patience,
+            arguments of the model, features, dates, fingerprints of the graph and of the training and
+            validation data...) are written next to its folder, with the versions,
+            the device and the number of threads. In the default folder, a checkpoint
+            trained with other settings, without fingerprints or interrupted is neither
+            loaded nor overwritten: the run gets a folder of its own. A checkpoint trained in
+            another environment is loaded with a warning.
         saving_directory : str, optional
-            Folder to store model weights.
+            Folder to store model weights. An existing checkpoint is loaded from it,
+            with a warning when its settings differ. It raises an error when the values
+            of the graph or of the data differ, or when their fingerprints are missing.
+        allow_unverified : bool, default=False
+            If True, such a checkpoint is loaded with a warning, for instance to
+            forecast new data with stored weights.
         plot_loss : bool, optional
             If True, plots training/validation curves.
         dynamic_graph : bool, optional
@@ -334,8 +408,10 @@ class Trainer:
             self.heads = self.model.heads
         except:
             self.heads = 0
+        explicit_directory = kwargs.get('saving_directory') is not None
         saving_directory = kwargs.get('saving_directory',
                                     f'./checkpoints/{self.model_name}_{self.adj_matrix}/batch{self.batch_size}_hidden{self.hidden_channels}_layers{self.num_layers}_epochs{self.num_epochs}')
+        saving_directory = os.fspath(saving_directory)
         # Multi-head convolutions change architecture (and state-dict shapes) with
         # the head count, so encode it in the checkpoint path. Without this a
         # heads=4 run would resolve to the heads=1 checkpoint, either loading the
@@ -353,11 +429,36 @@ class Trainer:
         if hasattr(self.model, 'conv_kwargs'):
                 for k, v in self.model.conv_kwargs.items():
                     saving_directory += f'_{k}{v}'
+        settings = self._training_settings(optimizer, patience, min_delta)
+        retrain = force_training
+        if not force_training and _checkpoint_file(saving_directory):
+            known, _ = _read_settings(saving_directory)
+            reason = _unverified(known, settings)
+            if reason and kwargs.get('allow_unverified', False):
+                warnings.warn(f"The checkpoint of {saving_directory} {reason}. It is loaded (allow_unverified=True).")
+            elif reason and explicit_directory:
+                raise ValueError(f"The checkpoint of {saving_directory} {reason}. Use force_training=True to retrain "
+                                 "and replace it, or allow_unverified=True to load it.")
+            elif explicit_directory:
+                if known != settings:
+                    changed = sorted(k for k in set(known) | set(settings) if known.get(k) != settings.get(k))
+                    warnings.warn(f"The checkpoint of {saving_directory} was trained with other settings "
+                                  f"({', '.join(changed)}). It is loaded; use force_training=True to retrain.")
+            elif known != settings:
+                digest = hashlib.sha1(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:8]
+                own = saving_directory + f'_cfg{digest}'
+                if reason and _checkpoint_file(own) is None:
+                    warnings.warn(f"The checkpoint of {saving_directory} {reason}. It is not used: "
+                                  f"this run is stored in {own}.")
+                saving_directory = own
+                # Weights without their settings are those of an interrupted training.
+                retrain = _read_settings(own)[0] != settings
         self.saving_directory = saving_directory
+        env = environment(DEVICE)
 
         # Resume from a partial checkpoint (fewer epochs, same other hyperparams)
         start_epoch = 0
-        if not force_training and (not os.path.exists(saving_directory) or len(os.listdir(saving_directory)) == 0):
+        if not force_training and _checkpoint_file(saving_directory) is None:
             parent_dir = os.path.dirname(saving_directory)
             dir_name   = os.path.basename(saving_directory)
             m = re.match(r'^(.*_epochs)(\d+)(.*?)$', dir_name)
@@ -369,23 +470,32 @@ class Trainer:
                     if dm:
                         n = int(dm.group(1))
                         full = os.path.join(parent_dir, d)
-                        if n < target_epochs and os.path.isdir(full) and len(os.listdir(full)) > 0:
+                        if n < target_epochs and _read_settings(full)[0] == settings and _checkpoint_file(full):
                             candidates.append((n, full))
                 if candidates:
                     best_n, best_path = max(candidates, key=lambda x: x[0])
-                    ckpt = os.path.join(best_path, os.listdir(best_path)[0])
+                    ckpt = _checkpoint_file(best_path)
                     print(f"Resuming from {best_n}-epoch checkpoint: {ckpt}")
+                    self._warn_environment(best_path, env)
                     self.model.load_state_dict(torch.load(ckpt, map_location=DEVICE))
                     start_epoch = best_n
 
-        if not os.path.exists(saving_directory) or len(os.listdir(saving_directory)) == 0 or force_training:
+        trained = True
+        if retrain or _checkpoint_file(saving_directory) is None:
             print("Training model...")
             os.makedirs(saving_directory, exist_ok=True)
-            clean_dir(saving_directory)
+            # The settings go first and come back last: an interruption leaves weights
+            # without settings, never with those of an earlier training.
+            if os.path.exists(_settings_file(saving_directory)):
+                os.remove(_settings_file(saving_directory))
+            _clear_checkpoints(saving_directory)
             train_losses = []
             val_losses = []
             best_loss = float('inf')
             num_epochs_final = self.num_epochs
+            if DEVICE.type == 'cuda':
+                torch.cuda.reset_peak_memory_stats(DEVICE)
+            started = time.perf_counter()
             for epoch in tqdm(range(start_epoch, self.num_epochs)):
                 params_filename = 'epoch{}.params'.format(epoch)
                 train_loss = self._run_epoch(optimizer, 'train', self.train_loader, return_attention=False)
@@ -399,7 +509,7 @@ class Trainer:
 
                 if val_loss < best_loss:
                     best_loss = val_loss
-                    clean_dir(saving_directory)
+                    _clear_checkpoints(saving_directory)
                     torch.save(self.model.state_dict(), os.path.join(saving_directory, params_filename))
 
                 early_stopping(val_loss)
@@ -408,14 +518,23 @@ class Trainer:
                     num_epochs_final = epoch + 1
                     break
 
+            seconds, epochs = time.perf_counter() - started, len(train_losses)
+            self.cost = {'parameters': sum(p.numel() for p in self.model.parameters()), 'epochs': epochs,
+                         'training_seconds': seconds, 'seconds_per_epoch': seconds / epochs if epochs else None,
+                         'peak_memory_mb': peak_memory_mb(DEVICE)}
+            write_json(_settings_file(saving_directory), {**settings, 'environment': env, 'cost': self.cost})
+
             # Reload the best checkpoint. The model in memory is at the last epoch, not the best.
-            self.model.load_state_dict(torch.load(os.path.join(saving_directory, os.listdir(saving_directory)[0]), map_location=DEVICE))
+            self.model.load_state_dict(torch.load(_checkpoint_file(saving_directory), map_location=DEVICE))
 
             if kwargs.get('plot_loss', False):
                 plot_losses(num_epochs_final, train_losses, val_losses, start_epoch=start_epoch)
         else:
             print("Loading pretrained model.")
-            self.model.load_state_dict(torch.load(os.path.join(saving_directory, os.listdir(saving_directory)[0]), map_location=DEVICE))
+            self._warn_environment(saving_directory, env)
+            self.cost = _read_cost(saving_directory)
+            trained = False
+            self.model.load_state_dict(torch.load(_checkpoint_file(saving_directory), map_location=DEVICE))
 
         # Refit WLS projection with validation error variances (diagonal covariance).
         # Diagonal W is always invertible and naturally downweights a noisy top-level
@@ -433,7 +552,12 @@ class Trainer:
             _ = self._run_epoch(optimizer, 'eval', self.val_loader, return_attention=self.return_attention, save=True, dataset_name='val')
             _ = self._run_epoch(optimizer, 'eval', self.test_loader, return_attention=self.return_attention, save=True, dataset_name='test')
 
+        started = time.perf_counter()
         _, preds, targets = self._predict(self.test_loader, split='test')
+        if len(self.dataset_test):
+            self.cost['inference_ms'] = 1000 * (time.perf_counter() - started) / len(self.dataset_test)
+        if trained:
+            write_json(_settings_file(saving_directory), {**settings, 'environment': env, 'cost': self.cost})
         output_groups = getattr(self, 'group_outputs_test', None) if self.return_group_outputs else None
 
         self.is_trained = True
@@ -448,6 +572,42 @@ class Trainer:
                 return (preds, targets, self.edge_index, self.edge_weight, output_groups)
             else:
                 return (preds, targets, self.edge_index, self.edge_weight)
+
+    @staticmethod
+    def _warn_environment(directory: str, env: Dict) -> None:
+        """Warn when a checkpoint was trained in another environment. It stays valid."""
+        known = _read_settings(directory)[1]
+        if known is None:
+            return                                  # an unverified checkpoint, already signalled
+        changed = [f"{k}: {known.get(k)} -> {v}" for k, v in env.items() if known.get(k) != v]
+        if changed:
+            warnings.warn(f"The checkpoint of {directory} was trained in another environment ({', '.join(changed)}). "
+                          "It is loaded; a new training may give other forecasts.")
+
+    def _training_settings(self, optimizer, patience, min_delta) -> Dict:
+        """What a checkpoint depends on, besides the epoch count, which names its folder."""
+        ds = self.dataset_train
+        frame = getattr(ds, 'dataframe', None)
+        dates = frame['date'] if frame is not None and 'date' in frame.columns else None
+        settings = {
+            'model': self.model.__class__.__name__, 'conv': self.model_name,
+            'model_config': getattr(self.model, 'init_config', None) or repr(self.model),
+            'conv_kwargs': dict(getattr(self.model, 'conv_kwargs', None) or {}),
+            'hidden_channels': self.hidden_channels, 'num_layers': self.num_layers, 'heads': self.heads,
+            'batch_size': self.batch_size, 'lr': [g['lr'] for g in optimizer.param_groups],
+            'optimizer': optimizer.__class__.__name__,
+            'optimizer_options': [{k: g[k] or 0 for k in ('betas', 'eps', 'weight_decay', 'momentum', 'dampening',
+                                                          'alpha', 'amsgrad', 'nesterov', 'fused') if k in g}
+                                  for g in optimizer.param_groups],
+            'loss_fn': self.loss_fn,
+            'lam_national': self.lam_national, 'patience': patience, 'min_delta': min_delta,
+            'seed': self.seed, 'init_seed': self.init_seed, 'adj_matrix': self.adj_matrix, 'target': getattr(ds, 'target_base', None),
+            'features': list(ds.features), 'out_channels': ds.out_channels, 'samples': len(ds),
+            'dates': None if dates is None or dates.empty else [str(dates.min()), str(dates.max())],
+            # The test split does not count: the weights do not depend on it.
+            'fingerprints': dataset_fingerprints(ds, self.dataset_val),
+        }
+        return json.loads(json.dumps(plain(settings)))
 
     def _run_epoch(self, optimizer, mode: str, loader: PyGDataLoader, return_attention: bool = False, save: bool = False, dataset_name: str = 'test') -> float:
         """
@@ -697,6 +857,11 @@ class Trainer:
         y_preds, y_targets = [], []
         collect_groups = self.return_group_outputs
         group_outputs_list = []
+
+        def by_node(values, batch):
+            # A batch stacks its graphs one after the other: [B * N, H] -> [N, B * H].
+            return values.reshape(batch.num_graphs, num_nodes, -1).permute(1, 0, 2).reshape(num_nodes, -1)
+
         with torch.no_grad():
             for batch in loader:
                 for attr in ['x', 'y_scaled', 'y', 'edge_weight', 'mask_y']:
@@ -715,7 +880,7 @@ class Trainer:
                         return_group_outputs=True,
                         return_attention=False
                     )
-                    group_outputs_list.append(group_outputs)
+                    group_outputs_list.append({g: by_node(v, batch) for g, v in group_outputs.items()})
                 else:
                     y_hat = self.model(
                         batch.x,
@@ -726,12 +891,10 @@ class Trainer:
                         return_attention=False
                     )
 
-                y_preds.append(y_hat)
-                y_targets.append(batch.y.cpu().detach())
+                y_preds.append(by_node(y_hat, batch))
+                y_targets.append(by_node(batch.y, batch).cpu().detach())
         y_targets = torch.hstack(y_targets)
-        y_targets = y_targets.reshape(num_nodes, -1)
-        y_preds = torch.hstack(y_preds)
-        y_preds = y_preds.reshape(num_nodes, -1)[:, :y_targets.shape[1]]
+        y_preds = torch.hstack(y_preds)[:, :y_targets.shape[1]]
         pred_rescaled = self._rescale_predictions(y_preds).cpu().detach()
         del y_preds
 
@@ -989,25 +1152,34 @@ class Trainer:
                 y_true = batch.y.reshape(n_graphs, num_nodes, -1).permute(1, 0, 2).reshape(num_nodes, -1)
 
                 y_hat_rescaled = self._rescale_predictions(y_hat)
-                base_errors_list.append(y_hat_rescaled.cpu() - y_true.cpu())
+                errors = y_hat_rescaled.cpu() - y_true.cpu()
+                mask = getattr(batch, 'mask_y', None)
+                if mask is not None:          # a missing target is stored as 0: not an error
+                    observed = mask.reshape(n_graphs, num_nodes, -1).permute(1, 0, 2).reshape(num_nodes, -1)
+                    errors = errors.masked_fill(observed.cpu() == 0, float('nan'))
+                base_errors_list.append(errors)
                 national_true_list.append(y_true.sum(dim=0).cpu())
 
         all_base_errors = torch.cat(base_errors_list, dim=1)   # [num_nodes, T_val]
-        base_vars = all_base_errors.var(dim=1).clamp(min=1e-6)  # [num_nodes]
+        complete = ~torch.isnan(all_base_errors).any(dim=0)     # [T_val], every node observed
+        if complete.sum() < 2:
+            raise ValueError("MinT needs at least two validation steps with every node observed.")
+        base_vars = torch.stack([e[~torch.isnan(e)].var() for e in all_base_errors]).clamp(min=1e-6)  # [num_nodes]
 
         if self.top_forecasts_val is not None:
             all_national_true = torch.cat(national_true_list)   # [T_val]
             T_common = min(len(all_national_true), self.top_forecasts_val.shape[0])
             top_err = self.top_forecasts_val[:T_common].cpu() - all_national_true[:T_common]
-            top_var = max(top_err.var().item(), 1e-6)
         else:
             T_common = all_base_errors.shape[1]
             top_err = all_base_errors.sum(dim=0)
-            top_var = max(top_err.var().item(), 1e-6)
+        complete = complete[:T_common]
+        top_err = top_err[complete]
+        top_var = max(top_err.var().item(), 1e-6)
 
         if self.reconcile_covariance == 'shrink':
             from graphtoolbox.training.reconciliation import error_covariance
-            E = torch.cat([all_base_errors[:, :T_common], top_err.reshape(1, -1)]).double().numpy()
+            E = torch.cat([all_base_errors[:, :T_common][:, complete], top_err.reshape(1, -1)]).double().numpy()
             W = error_covariance(E, 'shrink')
             return torch.tensor(W, dtype=torch.float32, device=DEVICE)
 
@@ -1316,8 +1488,8 @@ class RollingTrainer:
 
     - Window 0: train on ``df_train_base``, validate on ``df_val_base``, and
       forecast the first test window.
-    - Window k >= 1: train on ``df_train_base`` and test windows 0, ..., k-1
-      (expanding history) for ``num_epochs_update`` epochs, with the early
+    - Window k >= 1: always refit, on ``df_train_base`` and the dates of test
+      windows 0, ..., k-1 that precede window k (expanding history), for ``num_epochs_update`` epochs, with the early
       stopping of the Trainer on ``df_val_base``, then forecast test window k.
     - Last window: if fewer than ``window_size`` timestamps remain, the final
       window holds them.
@@ -1518,7 +1690,7 @@ class RollingTrainer:
         #  - init_kwargs: passed to Trainer(...)
         #  - train_kwargs: passed to trainer.train(...)
         exclude_train_keys = {
-            "num_epochs", "patience", "min_delta", "force_training",
+            "num_epochs", "patience", "min_delta", "force_training", "allow_unverified",
             "saving_directory", "plot_loss", "dynamic_graph", "save", "batch_size_save",
         }
         init_kwargs  = {k: v for k, v in self.trainer_kwargs.items() if k not in exclude_train_keys}
@@ -1545,10 +1717,12 @@ class RollingTrainer:
                 desc = "historical train"
             else:
                 # Windows k >= 1: base train + every past test window
-                train_df = pd.concat(
-                    [self.df_train_base] + past_test_dfs,
-                    axis=0
-                ).sort_values("date")
+                # Overlapping windows (step_size < window_size) share dates with each other
+                # and with this window: keep each past row once, before the window starts.
+                past = pd.concat(past_test_dfs, axis=0)
+                past = past[past["date"] < win_start]
+                past = past.drop_duplicates(["date", self.base_data.node_var])
+                train_df = pd.concat([self.df_train_base, past], axis=0).sort_values("date")
                 desc = f"historical + {len(past_test_dfs)} past test window(s)"
 
             ds_train, ds_val, ds_test = self._make_datasets(train_df, test_df_w)
@@ -1594,7 +1768,14 @@ class RollingTrainer:
                 **init_kwargs,
             )
 
-            out = trainer.train(**train_kwargs)
+            if w_id == 0:
+                out = trainer.train(**train_kwargs)
+            else:
+                # An update never reuses a checkpoint, and must not overwrite that of window 0.
+                with tempfile.TemporaryDirectory() as tmp:
+                    base = train_kwargs.get("saving_directory")
+                    folder = f"{os.path.normpath(base)}_window{w_id}" if base else os.path.join(tmp, "window")
+                    out = trainer.train(**{**train_kwargs, "force_training": True, "saving_directory": folder})
             preds, targets = out[0], out[1]
 
             print(
@@ -1625,7 +1806,7 @@ class RollingTrainer:
         if model is None:
             print(f"[RollingTrainer] Window 0 model: {self.num_epochs_initial} epochs on the training set")
             init_kwargs = {k: v for k, v in self.trainer_kwargs.items()
-                           if k not in {"num_epochs", "patience", "min_delta", "force_training",
+                           if k not in {"num_epochs", "patience", "min_delta", "force_training", "allow_unverified",
                                         "saving_directory", "plot_loss", "dynamic_graph", "save",
                                         "batch_size_save"}}
             if seed is not None:

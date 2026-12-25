@@ -120,9 +120,7 @@ data = DataClass(path_train="train.csv", path_test="test.csv",
                  data_kwargs=data_kwargs, folder_config=".")
 common = dict(data=data, dataset_kwargs=dataset_kwargs, out_channels=48,
               graph_folder="../graph_representations")
-train = GraphDataset(period="train", **common)
-scalers = dict(scalers_feat=train.scalers_feat, scalers_target=train.scalers_target)
-val, test = (GraphDataset(period=p, **scalers, **common) for p in ("val", "test"))
+train, val, test = GraphDataset.from_splits(**common)   # scalers fitted on the training split
 
 model = myGNN(in_channels=train.num_node_features, num_layers=2, hidden_channels=64,
               out_channels=48, conv_class=GATv2Conv)   # any PyG convolution

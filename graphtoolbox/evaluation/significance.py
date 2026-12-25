@@ -4,7 +4,8 @@ Every function operates on prediction arrays, never on model weights, so a full
 significance analysis runs on the cached forecasts without retraining anything.
 Given a set of forecasts and the ground truth, the module provides pairwise
 predictive-accuracy tests, bootstrap standard errors and confidence intervals
-for error metrics, and the Model Confidence Set.
+for error metrics, the uncertainty due to both the training seeds and the test
+period, and the Model Confidence Set.
 
 References
 ----------
@@ -20,6 +21,8 @@ Hansen, P. R., Lunde, A., & Nason, J. M. (2011). The model confidence set.
     Econometrica, 79(2), 453-497.
 Kunsch, H. R. (1989). The jackknife and the bootstrap for general stationary
     observations. The Annals of Statistics, 17(3), 1217-1241.
+Satterthwaite, F. E. (1946). An approximate distribution of estimates of
+    variance components. Biometrics Bulletin, 2(6), 110-114.
 """
 from dataclasses import dataclass
 from typing import Dict, Optional
@@ -259,7 +262,9 @@ def bootstrap_metric(pred, target, *, metric: str = "rmse", n_boot: int = 2000,
 
     Resampling whole blocks of consecutive time steps preserves the temporal
     dependence of forecast errors, which an i.i.d. bootstrap would destroy. The
-    default block length of 48 matches one day of half-hourly data.
+    default block length of 48 matches one day of half-hourly data. When the errors of
+    a day are strongly correlated, take several days (336 for a week): blocks of one day
+    straddle two days and underestimate the standard error.
 
     Parameters
     ----------
@@ -315,6 +320,98 @@ def bootstrap_table(preds: Dict[str, "np.ndarray"], target, *, metric: str = "rm
                       "ci_low": r.ci_low, "ci_high": r.ci_high}
     df = pd.DataFrame(rows).T
     return df.sort_values(metric)
+
+
+# --------------------------------------------------------------------------- #
+# Training seeds and test period together
+# --------------------------------------------------------------------------- #
+@dataclass
+class UncertaintyResult:
+    """Mean metric over seeds, or its difference between two models, with its two sources of error.
+
+    ``se_seed`` measures the variability between trainings and ``se_time`` that of the
+    test period. ``pvalue`` tests a zero difference and is None for a single model.
+    """
+    metric: str
+    estimate: float
+    se_seed: float
+    se_time: float
+    se: float
+    df: float
+    ci_low: float
+    ci_high: float
+    level: float
+    pvalue: Optional[float]
+
+
+def seed_time_uncertainty(preds, target, other=None, *, metric: str = "rmse", n_boot: int = 2000,
+                          block_len: int = 336, level: float = 0.95,
+                          seed: Optional[int] = 0) -> UncertaintyResult:
+    """Uncertainty of a metric averaged over training seeds, from the seeds and the test period.
+
+    The quantity is the metric of one training, averaged over trainings. It is not the
+    metric of the averaged forecast. With ``other``, it is the difference
+    ``metric(preds) - metric(other)``, negative when ``preds`` is better.
+
+    The variance over the test period comes from a moving-block bootstrap which draws the
+    same blocks for every seed and both models. The variance over seeds is the sample
+    variance divided by the number of seeds, without a bootstrap, which underestimates it
+    for a few seeds. The two are added, and the interval uses a Student-t distribution with
+    the degrees of freedom of Satterthwaite (1946). The part of the variance due to the
+    interaction of seeds and period counts twice, so the interval is slightly wide.
+
+    Parameters
+    ----------
+    preds, other : array-like, [seeds, time]
+        Forecasts of one series, one row per training. The two models may have different
+        numbers of seeds, at least two each. Their seeds are treated as independent.
+    target : array-like, [time]
+        Ground truth.
+    metric, n_boot, block_len, level, seed : see :func:`bootstrap_metric`.
+        The default block is one week of half-hourly data. A block of one day is too short:
+        when the errors of a day are strongly correlated, it underestimates the standard
+        error by about 15%, because most blocks straddle two days.
+
+    Returns
+    -------
+    UncertaintyResult
+    """
+    y = _np(target)
+
+    def rows(p):
+        p = np.stack([_np(r) for r in p])
+        if p.shape[1] != y.size:
+            raise ValueError("each row of the forecasts must have the length of the target")
+        if len(p) < 2:
+            raise ValueError("at least two seeds are needed to measure their variability")
+        return p
+
+    models = [rows(preds)] + ([] if other is None else [rows(other)])
+    sign = (1.0, -1.0)
+
+    def scores(idx):
+        return [np.array([_metric(r[idx], y[idx], metric) for r in p]) for p in models]
+
+    point = scores(slice(None))
+    estimate = sum(s * m.mean() for s, m in zip(sign, point))
+    rng = np.random.default_rng(seed)
+    draws = [sum(s * m.mean() for s, m in zip(sign, scores(_moving_block_indices(y.size, block_len, rng))))
+             for _ in range(n_boot)]
+    var_time = float(np.var(draws, ddof=1))
+    parts = [(float(m.var(ddof=1)) / m.size, m.size - 1) for m in point]
+    var_seed = sum(v for v, _ in parts)
+    var = var_time + var_seed
+    # The bootstrap variance rests on about one degree of freedom per block.
+    parts.append((var_time, max(y.size // block_len - 1, 1)))
+    df = var ** 2 / sum(v ** 2 / k for v, k in parts) if var > 0 else np.inf
+    se = float(np.sqrt(var))
+    half = float(stats.t.ppf(0.5 + level / 2, df)) * se
+    pvalue = None
+    if other is not None:
+        pvalue = float(2 * stats.t.sf(abs(estimate) / se, df)) if se > 0 else float(estimate == 0)
+    return UncertaintyResult(metric=metric, estimate=float(estimate), se_seed=float(np.sqrt(var_seed)),
+                             se_time=float(np.sqrt(var_time)), se=se, df=float(df), ci_low=float(estimate - half),
+                             ci_high=float(estimate + half), level=level, pvalue=pvalue)
 
 
 # --------------------------------------------------------------------------- #
@@ -377,7 +474,9 @@ def model_confidence_set(preds: Dict[str, "np.ndarray"], target, *,
     eliminated_order = []
     mcs_p = {names[i]: 1.0 for i in range(m0)}
     running_p = 0.0
+    included = None
 
+    # The elimination goes on below the confidence set, so that every model gets its p-value.
     while len(alive) > 1:
         a = np.array(alive)
         lbar = Lbar[a]                                              # [k]
@@ -398,15 +497,14 @@ def model_confidence_set(preds: Dict[str, "np.ndarray"], target, *,
         worst = a[worst_local]
         mcs_p[names[worst]] = running_p
 
-        if pval >= alpha:
-            break
-        eliminated_order.append(names[worst])
+        if included is None and pval >= alpha:
+            included = [names[i] for i in alive]
+        if included is None:
+            eliminated_order.append(names[worst])
         alive.remove(worst)
 
-    if len(alive) == 1:
-        mcs_p[names[alive[0]]] = max(running_p, mcs_p[names[alive[0]]])
-
-    included = [names[i] for i in alive]
+    if included is None:
+        included = [names[i] for i in alive]
     pvalues = pd.Series(mcs_p).sort_values(ascending=False)
     return MCSResult(included=included, pvalues=pvalues,
                      eliminated_order=eliminated_order, alpha=alpha)

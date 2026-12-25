@@ -1,10 +1,12 @@
 import colorama
 from datetime import timedelta
 from graphtoolbox.data.preprocessing import *
+from graphtoolbox.data.preprocessing import _naive_times
 from graphtoolbox.training.metrics import *
 from graphtoolbox.utils.helper_functions import *
 import numpy as np
 import os
+import re
 import pandas as pd
 pd.options.mode.chained_assignment = None
 from sklearn.preprocessing import MinMaxScaler
@@ -158,6 +160,7 @@ class DataClass:
         if self.features_to_lag is not None:
             df_concat = pd.concat([self.df_train_original, self.df_test_original], axis=0)
             df_concat = df_concat.sort_values([self.node_var, 'date'])
+            warn_irregular_lags(df_concat, self.node_var)
             lagged_cols = []
             for feature, (min_shift, max_shift) in self.features_to_lag.items():
                 assert feature in df_concat.columns, f"Column '{feature}' is not in the DataFrame!"
@@ -221,9 +224,12 @@ class DataClass:
         self.dummies = dummies
         if self.dummies is not None:
             # The splits are DataClass's own copies: the dummies are added to them in place.
-            self.df_train = extract_dummies(df_train_, self.dummies, inplace=True)
-            self.df_val = extract_dummies(df_val_, self.dummies, inplace=True)
-            self.df_test = extract_dummies(df_test_, self.dummies, inplace=True)
+            # The categories of the training split give every split the same columns.
+            ref = next((d for d in (df_train_, df_val_, df_test_) if len(d)), df_train_)
+            cats = dummy_categories(ref, self.dummies)
+            self.df_train = extract_dummies(df_train_, self.dummies, inplace=True, categories=cats)
+            self.df_val = extract_dummies(df_val_, self.dummies, inplace=True, categories=cats)
+            self.df_test = extract_dummies(df_test_, self.dummies, inplace=True, categories=cats)
         else:
             self.df_train = df_train_
             self.df_val = df_val_
@@ -269,6 +275,7 @@ class GraphDataset:
         Number of temporal steps grouped per graph sample (sliding window width).
     **kwargs :
         Additional options such as:
+
         - ``graph_folder`` (str): path to saved adjacency matrices.
         - ``adj_matrix`` (str): graph construction algorithm (default: `'space'`).
         - ``get_dummies`` (bool): whether to expand categorical dummy variables.
@@ -349,12 +356,16 @@ class GraphDataset:
             # Filtering then reset_index copied the frame twice even when every node was kept.
             self.dataframe = self.dataframe[keep].reset_index(drop=True)
 
-        self.features_base = [f for f in self.dataset_kwargs['features_base'] if f not in self.data_kwargs['dummies']]
+        dummies = list(self.data_kwargs.get('dummies') or [])
+        self.features_base = [f for f in self.dataset_kwargs['features_base'] if f not in dummies]
         if kwargs.get('get_dummies', True):
-            for dummy in self.data_kwargs['dummies']:
-                self.features_base += self.dataframe.filter(regex=f'{dummy}_').columns.tolist()
+            for dummy in dummies:
+                self.features_base += [c for c in self.dataframe.columns
+                                       if str(c).startswith(f'{dummy}_') and c not in self.features_base]
 
         self.feature_groups = dataset_kwargs.get('feature_groups', None)
+        if self.feature_groups:
+            self._order_features_by_group()
         self.target_base = self.dataset_kwargs['target_base']
 
         self.scalers_feat = scalers_feat
@@ -364,11 +375,95 @@ class GraphDataset:
         self.compact = bool(kwargs.get('compact', False))
 
         self._init_nodes()
+        self._check_target_lags()
+        self._check_windows()
         self._init_data()
         if self.compact:
             keep = [c for c in (self.data.node_var, f'{self.data.node_var}Int', 'date', self.target_base)
                     if c in self.dataframe.columns]
             self.dataframe = self.dataframe[keep]
+
+    @classmethod
+    def from_splits(cls, data, **options):
+        """
+        Training, validation and test datasets of a `DataClass`, with the scalers of the training one.
+
+        Parameters
+        ----------
+        data : DataClass
+            Preprocessed data container.
+        **options :
+            Arguments of ``GraphDataset`` shared by the three datasets, all but ``period``.
+            Scalers given here replace those fitted on the training split.
+
+        Returns
+        -------
+        tuple of GraphDataset
+            ``(train, val, test)``, identical to three separate calls.
+
+        Examples
+        --------
+        >>> train, val, test = GraphDataset.from_splits(data, graph_folder="graphs", out_channels=48)
+        """
+        train = cls(data, 'train', **options)
+        options = {**options, 'scalers_feat': train.scalers_feat, 'scalers_target': train.scalers_target}
+        return train, cls(data, 'val', **options), cls(data, 'test', **options)
+
+    def _check_target_lags(self):
+        """Refuse the lags of the target that hold its value at the forecast origin or later."""
+        lag = re.compile(re.escape(str(self.target_base)) + r'_l(-\d+|0)')
+        future = [f for f in self.features_base if lag.fullmatch(str(f))]
+        if future:
+            raise ValueError(f"Data leakage: {future[:5]} hold values of the target '{self.target_base}' that are "
+                             "not known at the forecast origin. Lags of the target start at 1.")
+
+    def _check_windows(self):
+        """
+        Warn when a window of ``out_channels`` rows is not a window of consecutive dates.
+
+        Rows are cut by position, node by node. A missing date shifts the following rows, and
+        a node with other dates than the rest is read at other dates in the same sample.
+        A gap that falls between two windows breaks none of them and is not reported here.
+        """
+        H, dates = self.out_channels, self.dataframe['date']
+        if not len(dates) or H < 1:
+            return
+        times, irregular = time_steps(dates)
+        rows = times.get_indexer(_naive_times(dates))
+        by_node = self.dataframe.groupby(self.data.node_var, sort=False).indices
+        order = np.arange(len(times))
+        other = [n for n in self.nodes if not np.array_equal(rows[by_node.get(n, [])], order)]
+        problems = []
+        if other:
+            problems.append(f"the rows of the nodes {other[:5]}{'...' if len(other) > 5 else ''} are not the dates "
+                            "of the split in order (missing, repeated or unsorted dates)")
+        inside = irregular[(irregular % H != 0) & (irregular < len(times) // H * H)]
+        if len(inside):
+            problems.append(f"{len(np.unique(inside // H))} windows contain an irregular time step, the first between "
+                            f"{times[inside[0] - 1]} and {times[inside[0]]}")
+        if problems:
+            warnings.warn(f"The windows of the '{self.period}' split are cut by rows and do not follow the dates: "
+                          + "; ".join(problems) + ".", UserWarning, stacklevel=3)
+
+    def _order_features_by_group(self):
+        """
+        Put the features in the order of ``feature_groups``.
+
+        ``AdditiveGraphModel`` reads each group as a block of consecutive columns, in the
+        order of the groups. Features that belong to no group come last. Nothing changes
+        when the features already follow the groups.
+        """
+        ordered = []
+        for group_name, names in self.feature_groups.items():
+            for name in names:
+                found = [name] if name in self.features_base else [f for f in self.features_base
+                                                                   if f.startswith(name + '_')]
+                twice = [f for f in found if f in ordered]
+                if twice:
+                    raise ValueError(f"[GraphDataset] {twice} listed twice in feature_groups "
+                                     f"(again in '{group_name}').")
+                ordered += found
+        self.features_base = ordered + [f for f in self.features_base if f not in set(ordered)]
 
     def _init_nodes(self):
         """Initialize node count (`num_nodes`) based on the unique node identifiers."""
@@ -601,11 +696,12 @@ class GraphDataset:
 
         Notes
         -----
-        If the specified adjacency file is missing, uses an identity matrix instead.
+        If the specified adjacency file is missing, warns and uses an identity matrix instead.
         """
         adj_path = os.path.join(self.graph_folder, self.adj_matrix, 'W.txt')
         if not os.path.exists(adj_path):
-            print(f"{self.adj_matrix} is invalid. Using identity matrix.")
+            warnings.warn(f"No graph file at {adj_path}: the identity graph is used, so no node reads another one.",
+                          UserWarning, stacklevel=2)
             return dense_to_sparse(torch.eye(self.num_nodes))
         # float32, the dtype of training: float64 weights were cast at every batch.
         A = torch.tensor(np.loadtxt(adj_path, delimiter=' ', usecols=range(self.num_nodes)),

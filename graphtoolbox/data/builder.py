@@ -1,3 +1,5 @@
+import tempfile
+
 from fastdtw import fastdtw
 from graphtoolbox.data.preprocessing import *
 from graphtoolbox.models.gnn import myGNN
@@ -57,7 +59,13 @@ class GraphBuilder:
     load_signal : bool
         Whether to reuse a pre-computed reduced signal.
     reduce_method : str
-        Signal reduction strategy used by :meth:`reduce_signal`.
+        Signal compared by the data-driven graphs, see :meth:`reduce_signal`:
+        ``'target'`` keeps the training series of the target, standardized per node, so that ``'dtw'``,
+        ``'correlation'`` and ``'precision'`` compare the series themselves;
+        ``'svd'`` (default) and ``'identity'`` both keep the time average of each
+        feature of the node, so the graphs then compare vectors of averages and
+        no singular value decomposition is involved; ``'resiter'`` keeps the
+        validation residuals of a GNN refitted on its own residual graph.
     folder_config : str or None
         Folder path containing saved positional or configuration data.
     df_pos : pandas.DataFrame or None
@@ -131,21 +139,15 @@ class GraphBuilder:
             W = np.loadtxt(file)
             print(f"Loaded graph file {file}.")
         else:
-            Y = np.asarray(self.reduce_signal(**kwargs), float)
+            # The spatial graph reads the positions only.
+            Y = np.zeros((1, 1)) if algo == "space" else np.asarray(self.reduce_signal(**kwargs), float)
             bad_mask = ~np.isfinite(Y)
             if bad_mask.any():
                 print(f"[GraphBuilder] Warning: found {bad_mask.sum()} non-finite entries in Y, setting to 0.")
                 Y = np.nan_to_num(Y, nan=0.0, posinf=0.0, neginf=0.0)
             N = self.graph_dataset_train.num_nodes
             if algo == "space":
-                threshold = kwargs.get("threshold", 0.0)
-                stations_np = self.df_pos[["LONGITUDE", "LATITUDE"]].to_numpy()
-                dist_mat_condensed = pdist(stations_np, metric=get_geodesic_distance)
-                sigma = np.median(dist_mat_condensed)
-                W_space = squareform(
-                    get_exponential_similarity(dist_mat_condensed, sigma, threshold)
-                )
-                W = W_space + np.eye(N)
+                W = self._space_graph(kwargs.get("threshold", 0.0))
             elif algo == "correlation":
                 corr = 1 - np.corrcoef(Y)
                 bandwidth = np.median(corr)
@@ -157,9 +159,12 @@ class GraphBuilder:
                     print("[GraphBuilder] Warning: non-finite entries in cov, nan_to_num.")
                     cov = np.nan_to_num(cov, nan=0.0, posinf=0.0, neginf=0.0)
                 prec = pinv(cov)
-                prec = 1 - (prec - np.min(prec)) / (np.max(prec) - np.min(prec))
-                bandwidth = np.median(prec)
-                W = get_exponential_similarity(prec, bandwidth=bandwidth, threshold=0.0)
+                # Partial correlation of two nodes given the others: -P_ij / sqrt(P_ii P_jj).
+                scale = np.sqrt(np.clip(np.diag(prec), 1e-300, None))
+                partial = np.clip(-prec / np.outer(scale, scale), -1.0, 1.0)
+                np.fill_diagonal(partial, 1.0)
+                dist = 1 - partial
+                W = get_exponential_similarity(dist, bandwidth=np.median(dist), threshold=0.0)
             elif algo == "gl3sr":
                 a = kwargs.get("a", 0.98)
                 alpha = kwargs.get("alpha", 1e-4)
@@ -207,89 +212,76 @@ class GraphBuilder:
             reduced_signal = np.loadtxt(file)
             print(f"Loaded signal file {file}.")
         else:
-            if self.reduce_method.lower() == "svd":
-                signals = []
-                node_var_int = f"{self.data.node_var}Int"
-                for r in range(self.graph_dataset_train.num_nodes):
-                    signal = self.dataframe[
-                        self.dataframe[node_var_int] == r
-                    ][self.graph_dataset_train.features].to_numpy()
-                    # signal: (T_r, F).
-                    if signal.size == 0:
-                        # no data -> use zeros
-                        F = len(self.graph_dataset_train.features)
-                        signals.append(np.zeros((1, F), dtype=float))
-                        continue
-                    node_vec = signal.mean(axis=0, keepdims=True)  # (1, F)
-                    signals.append(node_vec)
-                # shape: (num_nodes, F)
-                reduced_signal = np.concatenate(signals, axis=0)
-            elif self.reduce_method.lower() == "identity":
-                # e.g., mean over time per node-feature
-                node_var_int = f"{self.data.node_var}Int"
-                signals = []
-                for r in range(self.graph_dataset_train.num_nodes):
-                    signal = self.dataframe[
-                        self.dataframe[node_var_int] == r
-                    ][self.graph_dataset_train.features].to_numpy()
-                    if signal.size == 0:
-                        F = len(self.graph_dataset_train.features)
-                        signals.append(np.zeros((1, F), dtype=float))
-                    else:
-                        signals.append(signal.mean(axis=0, keepdims=True))
-                reduced_signal = np.concatenate(signals, axis=0)
+            if self.reduce_method.lower() in ("svd", "identity"):
+                reduced_signal = np.concatenate([
+                    v.mean(axis=0, keepdims=True) if len(v) else np.zeros((1, v.shape[1]))
+                    for v in self._node_values(self.graph_dataset_train.features)
+                ], axis=0)
+            elif self.reduce_method.lower() == "target":
+                series = [v[:, 0].astype(float) for v in self._node_values([self.graph_dataset_train.target_base])]
+                if len({len(v) for v in series}) != 1:
+                    raise ValueError("reduce_method='target' needs the same dates for every node.")
+                reduced_signal = np.stack(series)
+                reduced_signal = reduced_signal[:, np.isfinite(reduced_signal).all(axis=0)]
+                # One scale for every node: DTW then compares shapes, not consumption levels.
+                reduced_signal -= reduced_signal.mean(axis=1, keepdims=True)
+                reduced_signal /= np.maximum(reduced_signal.std(axis=1, keepdims=True), 1e-12)
             elif self.reduce_method.lower() == "resiter":
-                k_max = kwargs.get("k_max", 10)
-                threshold = kwargs.get("threshold", 0.71)
-                model_base = kwargs.get("model_base", "sage").lower()
-                hidden_channels = kwargs.get("hidden_channels", 128)
-                num_layers = kwargs.get("num_layers", 3)
-                num_epochs = kwargs.get("num_epochs", 10)
-                if model_base == "sage":
-                    gnn_base = myGNN(
-                        in_channels=self.graph_dataset_train.num_node_features,
-                        num_layers=num_layers,
-                        hidden_channels=hidden_channels,
-                        out_channels=1,
-                        conv_class=SAGEConv,
-                        conv_kwargs={'project': True},
-                    )
-                elif model_base == "gcn":
-                    gnn_base = myGNN(
-                        in_channels=self.graph_dataset_train.num_node_features,
-                        num_layers=num_layers,
-                        hidden_channels=hidden_channels,
-                        out_channels=1,
-                        conv_class=GCNConv,
-                    )
-                else:
-                    raise NotImplementedError("Only GCN and SAGE are implemented!")
-
-                for k in range(k_max):
-                    if k == 0:
-                        W_iter = torch.tensor(
-                            self.build_graph(algo="space", threshold=threshold),
-                            dtype=torch.float32,
-                        )
-                    else:
-                        W_iter = torch.tensor(np.corrcoef(reduced_signal), dtype=torch.float32)
-
-                    edge_index, edge_weight = dense_to_sparse(W_iter)
-                    trainer = Trainer(
-                        model=gnn_base,
-                        dataset_train=self.graph_dataset_train,
-                        dataset_val=self.graph_dataset_val,
-                        dataset_test=self.graph_dataset_val,
-                        edge_index=edge_index,
-                        edge_weight=edge_weight,
-                    )
-                    pred_model_val, target_val, _, _ = trainer.train(
-                        num_epochs=num_epochs, force_training=True
-                    )
-                    reduced_signal = target_val - pred_model_val
-                    print(
-                        f"distance between matrices: {np.linalg.norm(np.corrcoef(reduced_signal) - W_iter.numpy())}"
-                    )
+                reduced_signal = self._residual_iteration(**kwargs)
             else:
                 raise NotImplementedError(f"Reduction method {self.reduce_method} not implemented.")
         return reduced_signal
+
+    def _node_values(self, columns):
+        """Training rows of each node, in the order of the nodes of the dataset."""
+        node_var = self.data.node_var
+        return [self.dataframe.loc[self.dataframe[node_var] == node, columns].to_numpy()
+                for node in self.graph_dataset_train.nodes]
+
+    def _space_graph(self, threshold=0.0):
+        """Gaussian kernel of the geodesic distance between the nodes, with self-loops."""
+        if self.df_pos is None or len(self.df_pos) == 0:
+            raise ValueError("The spatial graph needs `df_pos` in the config.py of folder_config.")
+        dist = pdist(self.df_pos[["LONGITUDE", "LATITUDE"]].to_numpy(), metric=get_geodesic_distance)
+        W = squareform(get_exponential_similarity(dist, np.median(dist), threshold))
+        return W + np.eye(self.graph_dataset_train.num_nodes)
+
+    def _residual_iteration(self, k_max=10, threshold=0.71, model_base="sage", hidden_channels=128,
+                            num_layers=3, num_epochs=10, batch_size=32, lr=1e-3, **_):
+        """
+        Validation residuals of a GNN whose graph is refitted on its own residuals.
+
+        The first graph is spatial; each later one holds the positive correlations of the
+        residuals of the previous step. The graphs of the datasets are restored at the end.
+        """
+        convs = {"sage": (SAGEConv, {"project": True}), "gcn": (GCNConv, {})}
+        if model_base.lower() not in convs:
+            raise NotImplementedError("Only GCN and SAGE are implemented!")
+        conv, conv_kwargs = convs[model_base.lower()]
+        train, val = self.graph_dataset_train, self.graph_dataset_val
+        model = myGNN(in_channels=train.num_node_features, num_layers=num_layers,
+                      hidden_channels=hidden_channels, out_channels=train.out_channels,
+                      conv_class=conv, conv_kwargs=conv_kwargs)
+        saved = [(ds, ds.edge_index, ds.edge_weight) for ds in (train, val)]
+        W = self._space_graph(threshold)
+        try:
+            for _k in range(k_max):
+                edge_index, edge_weight = dense_to_sparse(torch.tensor(W, dtype=torch.float32))
+                for ds in (train, val):
+                    ds.edge_index, ds.edge_weight = edge_index, edge_weight
+                    ds._prepare_graph_data()
+                trainer = Trainer(model=model, dataset_train=train, dataset_val=val, dataset_test=val,
+                                  batch_size=batch_size, reconcile=False,
+                                  model_kwargs={"lr": lr, "num_epochs": num_epochs})
+                with tempfile.TemporaryDirectory() as tmp:
+                    pred, target, *_rest = trainer.train(force_training=True,
+                                                         saving_directory=os.path.join(tmp, "resiter"))
+                residuals = (target.cpu() - pred.cpu()).numpy()
+                W_next = np.clip(np.nan_to_num(np.corrcoef(residuals)), 0.0, None)
+                print(f"distance between matrices: {np.linalg.norm(W_next - W)}")
+                W = W_next
+        finally:
+            for ds, edge_index, edge_weight in saved:
+                ds.edge_index, ds.edge_weight = edge_index, edge_weight
+                ds._prepare_graph_data()
+        return residuals

@@ -85,6 +85,9 @@ class Optimizer():
         self.patience = kwargs.get('patience', 20)
         self.min_delta = kwargs.get('min_delta', 0.0)
         self.is_optimized = False
+        self.lr = kwargs.get('lr', 1e-3)       # used when `lr` is not searched
+        if 'batch_size' in self.optim_kwargs:
+            warnings.warn("optim_kwargs['batch_size'] is ignored: the search draws from [16, 32, 64, 128].")
 
     def _run_epoch(self, optimizer, mode: str, loader: PyGDataLoader) -> float:
         """
@@ -160,12 +163,12 @@ class Optimizer():
             
     def _build_model_tag(self, hp, batch_size):
         """
-        Build checkpoint tag from sampled hyperparameters (except lr, batch_size, adj_matrix).
+        Build checkpoint tag from sampled hyperparameters (except batch_size, adj_matrix).
         """
         if not isinstance(hp, dict):
             raise TypeError(f"_build_model_tag expects a dict, got {type(hp)}")
 
-        skip = {"lr", "batch_size", "adj_matrix"}
+        skip = {"batch_size", "adj_matrix"}
         parts = [f"batch{batch_size}"]
 
         for key, val in hp.items():
@@ -209,7 +212,7 @@ class Optimizer():
             if p.name not in ("self", "args", "kwargs")
         }
         model_kwargs = {k: v for k, v in sampled.items() if k in model_param_names}
-        conv_kwargs = {k: v for k, v in sampled.items() if k not in model_param_names}
+        conv_kwargs = {k: v for k, v in sampled.items() if k not in model_param_names and k != 'lr'}
 
         is_additive = self.model_class.__name__ == "AdditiveGraphModel"
         if is_additive:

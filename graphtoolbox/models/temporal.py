@@ -15,6 +15,8 @@ from inspect import signature
 import torch
 import torch.nn as nn
 
+from graphtoolbox.utils.reproducibility import records_arguments
+
 
 def _cheb_basis(x, prop, K):
     """Chebyshev basis [T_0(L̂)x, ..., T_{K-1}(L̂)x] given a sparse propagation matrix."""
@@ -129,7 +131,7 @@ def lag_sequence_indices(features, target="load"):
     pattern = re.compile(rf"{re.escape(target)}_l(\d+)$")
     lags = []
     for i, name in enumerate(features):
-        match = pattern.search(name)
+        match = pattern.fullmatch(name)
         if match is not None:
             lags.append((int(match.group(1)), i))
     lags.sort(key=lambda item: -item[0])          # l48, l47, ... l1 (oldest -> newest)
@@ -295,6 +297,7 @@ class TemporalGNN(nn.Module):
         Number of features per sequence step (default ``1``).
     """
 
+    @records_arguments
     def __init__(self, in_channels, hidden_channels, out_channels, cell_class,
                  seq_idx, static_idx, cell_kwargs=None, seq_channels=1, **kwargs):
         super().__init__()

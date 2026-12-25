@@ -13,6 +13,8 @@ from torch_geometric.nn import (
 )
 from torch_geometric.nn.conv import WLConv
 
+from graphtoolbox.utils.reproducibility import records_arguments
+
 # Convolutions whose C++ kernels only support CPU (torch-cluster kNN, torch-sparse ops).
 # ConvAdapter keeps these on CPU permanently so autograd is never broken by device moves.
 _CPU_ONLY_CONVS = {"DynamicEdgeConv", "SplineConv", "PANConv", "XConv", "GravNetConv"}
@@ -72,6 +74,54 @@ def attention_per_graph(edge_index, weights, num_graphs, nodes_per_graph):
     return base.cpu(), out.view(num_graphs, E, -1)
 
 
+# Options of the adapter itself. They are accepted for the convolutions that use them.
+_EDGE_DIM_CONVS = {"CGConv", "GMMConv", "GeneralConv", "SplineConv", "NNConv"}
+_RESERVED_KWARGS = {"in_channels", "out_channels", "channels"}
+
+
+def resolve_heads(heads, conv_kwargs):
+    """Head count given by the ``heads`` argument or by ``conv_kwargs['heads']``."""
+    asked = (conv_kwargs or {}).get("heads")
+    if asked is None:
+        return heads
+    if heads not in (1, asked):
+        raise ValueError(f"heads={heads} contradicts conv_kwargs['heads']={asked}")
+    return asked
+
+
+def _user_conv_kwargs(conv_class, base_kwargs):
+    """Constructor arguments requested by the user; unknown names raise a TypeError."""
+    name = conv_class.__name__
+    accepted = set()
+    for cls in conv_class.__mro__:
+        if cls in (nn.Module, object):
+            break
+        params = signature(cls.__init__).parameters
+        accepted |= {k for k, p in params.items()
+                     if k != "self" and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)}
+        # Without **kwargs the arguments of the parent class cannot be reached.
+        if not any(p.kind is p.VAR_KEYWORD for p in params.values()):
+            break
+    out, unknown = {}, []
+    for key, value in base_kwargs.items():
+        if key == "heads" and "heads" in accepted:
+            continue                                  # see resolve_heads
+        if key in _RESERVED_KWARGS:
+            raise TypeError(f"conv_kwargs[{key!r}] is set by GraphToolbox and cannot be passed")
+        if key == "edge_dim" and name in _EDGE_DIM_CONVS:
+            continue                                  # read by the adapter
+        if key in accepted:
+            out[key] = value
+        elif key == "add_self_loops" and not value:
+            continue                                  # nothing to switch off
+        else:
+            unknown.append(key)
+    if unknown:
+        raise TypeError(f"{name} does not accept conv_kwargs {sorted(unknown)}; "
+                        f"accepted: {sorted(accepted - _RESERVED_KWARGS)}")
+    return out
+
+
 class ConvAdapter(nn.Module):
     """Wraps any PyG convolution for use inside ``myGNN``.
 
@@ -102,12 +152,17 @@ class ConvAdapter(nn.Module):
     heads : int, optional
         Number of attention heads (default 1).
     base_kwargs : dict, optional
-        Extra keyword arguments forwarded to the conv constructor.
+        Extra keyword arguments forwarded to the conv constructor. They override the
+        defaults of the adapter (``K=4, alpha=0.9`` for ``APPNP``, ``K=3`` for
+        ``ChebConv``, ``num_layers=2`` for ``GatedGraphConv``...). A name that the
+        convolution does not accept raises a ``TypeError``.
     """
 
     def __init__(self, conv_class, in_dim, hidden_channels, heads=1, base_kwargs=None):
         super().__init__()
-        base_kwargs = base_kwargs or {}
+        base_kwargs = dict(base_kwargs or {})
+        user_kwargs = _user_conv_kwargs(conv_class, base_kwargs)
+        heads = resolve_heads(heads, base_kwargs)
         self.conv_class = conv_class
         self.in_dim = in_dim
         self.hidden_channels = hidden_channels
@@ -258,6 +313,10 @@ class ConvAdapter(nn.Module):
         if name == "SignedConv" and "first_aggr" in ctor_params:
             kwargs.setdefault("first_aggr", True)
 
+        # The arguments of the user override the defaults above. ``concat=True`` is the
+        # default, and is given up when there are more heads than latent dimensions.
+        kwargs.update({k: v for k, v in user_kwargs.items() if not (k == "concat" and v)})
+
         # instantiate convolution
         self.conv = conv_class(**kwargs)
         self.capture_attention = False
@@ -285,6 +344,10 @@ class ConvAdapter(nn.Module):
             self._forward_params = set(signature(self.conv.forward).parameters.keys())
         except Exception:
             self._forward_params = set()
+        # Edge inputs that change the output. FAConv drops the weights when it normalizes them itself.
+        self.reads_edge_weight = "edge_weight" in self._forward_params and not (
+            type(self.conv).__name__ == "FAConv" and getattr(self.conv, "normalize", False))
+        self.reads_edge_attr = "edge_attr" in self._forward_params
 
     def _apply(self, fn, recurse=True):
         # PyTorch routes both .to(device) and .cuda() through _apply().
@@ -393,6 +456,7 @@ class ConvAdapter(nn.Module):
         return out
 
 class myGNN(nn.Module):
+    @records_arguments
     def __init__(
         self,
         in_channels: int,
@@ -408,7 +472,7 @@ class myGNN(nn.Module):
         super().__init__()
         self.conv_class = conv_class
         self.conv_kwargs = conv_kwargs or {}
-        self.heads = heads
+        self.heads = heads = resolve_heads(heads, self.conv_kwargs)
         # When True, the scalar edge weights are also passed as a one-dimensional
         # edge attribute to the convolutions that take one (GATConv, GATv2Conv,
         # TransformerConv, ...), which otherwise receive a constant attribute.
@@ -436,6 +500,21 @@ class myGNN(nn.Module):
 
         self.norm_final = nn.LayerNorm(block_dim)
         self.fc = nn.Linear(block_dim, out_channels)
+
+    def _warn_ignored_weights(self, edge_index, edge_weight, edge_attr):
+        """Warn once when the weights differ between edges and no layer reads them."""
+        if edge_weight is None or getattr(self, "_weights_warned", False):
+            return
+        adapter = self.layers[0].conv if len(self.layers) else None
+        if adapter is None or adapter.reads_edge_weight or (adapter.reads_edge_attr and edge_attr is not None):
+            return
+        w = edge_weight.detach().reshape(-1)[edge_index[0] != edge_index[1]]
+        if w.numel() and bool(w.max() > w.min()):
+            self._weights_warned = True
+            fix = ("Pass edge_weight_as_attr=True to use them." if adapter.reads_edge_attr
+                   else "This convolution has no input for them.")
+            warnings.warn(f"{self.conv_class.__name__} ignores the edge weights of the graph and reads only which "
+                          f"edges exist. {fix}", UserWarning, stacklevel=2)
 
     def forward(self, x, edge_index, edge_weight=None, edge_attr=None, return_attention=False, **kwargs):
         batch_vec = kwargs.get("batch", None)
@@ -476,6 +555,7 @@ class myGNN(nn.Module):
 
         if edge_attr is None and self.edge_weight_as_attr and edge_weight is not None:
             edge_attr = edge_weight.to(torch.float32).view(-1, 1)
+        self._warn_ignored_weights(edge_index, edge_weight, edge_attr)
 
         x = self.node_encoder(x)
         x0 = x  # for DeepGCN residuals
@@ -550,6 +630,7 @@ class GatedMultiConvGNN(nn.Module):
         Per-branch extra kwargs forwarded to ``myGNN`` (default: all None).
     """
 
+    @records_arguments
     def __init__(
         self,
         in_channels: int,
@@ -653,6 +734,7 @@ class AdditiveGraphModel(nn.Module):
     group_index_map : dict[str, slice]
         Slices locating each group inside the concatenated feature tensor.
     """
+    @records_arguments
     def __init__(
         self,
         feature_group_dims: dict,
@@ -884,8 +966,8 @@ class AdditiveGraphModel(nn.Module):
             group_outputs[gname] = y_g
             attention_per_group[gname] = attn_g
             total = total + y_g
-            
-        y_hat = total + self.bias
+
+        y_hat = total / float(G) + self.bias      # average over groups, as in the fast path
 
         if not return_group_outputs and not return_attention:
             return y_hat

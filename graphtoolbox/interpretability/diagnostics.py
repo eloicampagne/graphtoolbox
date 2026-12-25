@@ -17,8 +17,8 @@ class RegressionExplanationWrapper(nn.Module):
         super().__init__()
         self.model = model
 
-    def forward(self, x, edge_index, **kwargs):
-        output = self.model(x, edge_index)
+    def forward(self, x, edge_index, edge_weight=None, **kwargs):
+        output = self.model(x, edge_index, edge_weight=edge_weight)
         return output[0] if isinstance(output, (tuple, list)) else output
 
 
@@ -35,6 +35,13 @@ def make_edge_explainer(model, epochs: int = 100):
     )
 
 
+def _explain(explainer, graph):
+    """Edge mask of one snapshot, explained with the edge weights the model reads."""
+    weight = getattr(graph, "edge_weight", None)
+    extra = {} if weight is None else {"edge_weight": weight.float()}
+    return explainer(graph.x, graph.edge_index, **extra).edge_mask.detach().cpu().numpy()
+
+
 def compute_edge_masks(dataset, model, epochs: int = 100, limit: int | None = None,
                        output_path: str | None = None) -> np.ndarray:
     """Run an edge explainer on graph snapshots and optionally cache its masks."""
@@ -42,9 +49,7 @@ def compute_edge_masks(dataset, model, epochs: int = 100, limit: int | None = No
     count = len(dataset) if not limit else min(limit, len(dataset))
     masks = []
     for index in range(count):
-        graph = dataset[index]
-        explanation = explainer(graph.x, graph.edge_index)
-        masks.append(explanation.edge_mask.detach().cpu().numpy())
+        masks.append(_explain(explainer, dataset[index]))
     stacked = np.stack(masks)
     if output_path is not None:
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -59,21 +64,19 @@ def topk_indices(values, count: int) -> set[int]:
 
 def explainer_reproducibility(dataset, model, day: int = 0, runs: int = 2,
                               epochs: int = 100) -> dict[str, float]:
-    """Measure agreement between independent explanations of one snapshot."""
+    """Agreement between independent explanations of one snapshot, averaged over the pairs of runs."""
     if runs < 2:
         raise ValueError("runs must be at least two")
     explainer = make_edge_explainer(model, epochs=epochs)
     graph = dataset[day]
-    masks = [explainer(graph.x, graph.edge_index).edge_mask.detach().cpu().numpy()
-             for _ in range(runs)]
+    masks = [_explain(explainer, graph) for _ in range(runs)]
+    pairs = [(i, j) for i in range(runs) for j in range(i)]
     top_count = max(1, len(masks[0]) // 10)
-    top_overlap = topk_indices(masks[0], top_count).intersection(
-        topk_indices(masks[1], top_count)
-    )
+    tops = [topk_indices(m, top_count) for m in masks]
     return {
-        "correlation": float(np.corrcoef(masks[0], masks[1])[0, 1]),
+        "correlation": float(np.mean([np.corrcoef(masks[i], masks[j])[0, 1] for i, j in pairs])),
         "top_count": top_count,
-        "top_overlap": len(top_overlap),
+        "top_overlap": float(np.mean([len(tops[i] & tops[j]) for i, j in pairs])),
         "chance_overlap": float(top_count * top_count / len(masks[0])),
     }
 

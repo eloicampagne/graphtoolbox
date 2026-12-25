@@ -6,7 +6,7 @@ import shutil
 import torch
 from typing import Any, Dict, Optional
 
-DEVICE = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+DEVICE = torch.device(os.environ.get('GRAPHTOOLBOX_DEVICE') or ('cuda:0' if torch.cuda.is_available() else 'cpu'))
 
 def clean_dir(directory: str) -> None:
     """
@@ -151,9 +151,19 @@ def load_config(folder_config: str):
     Returns:
         Configuration file.
     """
+    import importlib.util
     import sys
-    sys.path.append(folder_config)
-    import config
+    folder = os.path.abspath(folder_config or '.')
+    if folder not in sys.path:                     # a config may import its neighbours
+        sys.path.append(folder)
+    path = os.path.join(folder, 'config.py')
+    if not os.path.exists(path):
+        import config                              # any config.py on the path, as before
+        return config
+    # Read from its own path: `import config` returned the first config loaded for every folder.
+    spec = importlib.util.spec_from_file_location('config', path)
+    config = importlib.util.module_from_spec(spec)
+    exec(compile(open(path, encoding='utf-8').read(), path, 'exec'), config.__dict__)
     return config
 
 def load_kwargs(folder_config: str, kwargs: str) -> Dict[str, Any]:
@@ -227,7 +237,7 @@ def update_config(folder_config: str, kwargs: str, new_config: Dict[str, Any]) -
         new_kwargs.update(new_config)
     else:
         raise ValueError(f"The dictionary '{kwargs}' does not exist in the config file.")
-    save_config(kwargs, new_kwargs)
+    save_config(folder_config, kwargs, new_kwargs)
 
 def parser_config(config: str) -> Dict[str, Any]:
     """
@@ -337,8 +347,10 @@ def get_exponential_similarity(
     res_arr = np.where(exp_similarity > threshold, exp_similarity, 0.0)
     return res_arr
 
-def build_adjacency_matrix(edge_index, edge_weight):
-    num_nodes = edge_index.unique().size()[0]
+def build_adjacency_matrix(edge_index, edge_weight, num_nodes=None):
+    """Dense adjacency matrix. Pass ``num_nodes`` when the last nodes have no edge."""
+    if num_nodes is None:
+        num_nodes = int(edge_index.max()) + 1
     adj_matrix = torch.zeros((num_nodes, num_nodes))
     adj_matrix[edge_index[0], edge_index[1]] = edge_weight.float()
     return adj_matrix

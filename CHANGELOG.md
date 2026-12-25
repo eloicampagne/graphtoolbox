@@ -1,5 +1,82 @@
 # Changelog
 
+## 0.3.5 — 2026-12-25
+
+### Fixed
+
+- `conv_kwargs` reach the convolution. Up to 0.3.4 almost all of them (`K`, `alpha`, `aggr`, `dropout`,
+  `heads`, `num_layers`...) were silently ignored: `APPNP` always ran with `K=4, alpha=0.9`, `ChebConv`
+  and `TAGConv` with `K=3`, `GatedGraphConv` with `num_layers=2`, and attention convolutions with the
+  `heads` argument of the model only. The defaults are unchanged. **Models that passed `conv_kwargs` were
+  not the ones requested, and their results change.** A name the convolution does not accept raises a
+  `TypeError`; `add_self_loops=False` is accepted by every convolution.
+- `Trainer._predict` gives the same forecasts for every batch size. With more than one graph per batch it
+  mixed nodes and days, silently when the shapes allowed it.
+- `Trainer.train` no longer loads, from its default folder, a checkpoint trained with other settings
+  (learning rate, loss, seed, features, dates...). The settings are written in a `.json` file next to the
+  folder. A folder given by `saving_directory` is still loaded, with a warning when these settings differ,
+  and its files other than `*.params` are no longer deleted.
+- **A checkpoint is tied to the values of its graph and data.** Its settings hold fingerprints of the edges
+  and weights, and of the training and validation samples and scalers. A graph rebuilt under the same name,
+  or corrected data with the same dates, was silently given the old weights. In the default folder the run
+  now gets a folder of its own; in `saving_directory`, `train()` raises a `ValueError`. Checkpoints written
+  before 0.3.5 have no fingerprints and are treated the same way. `train(allow_unverified=True)` loads
+  them with a warning, which code that forecasts new data with stored weights now needs. The test split
+  does not count, because the weights do not depend on it.
+- The settings of a checkpoint hold every argument of the model and the options of the optimizer.
+  The seed in effect when the weights are drawn is one of them: with `set_seed(1)` after `set_seed(0)`, the
+  default folder gave the forecasts of the first seed.
+  `edge_weight_as_attr`, the convolution of `AdditiveGraphModel` or a weight decay could change and the
+  old weights were still loaded.
+- An interrupted training no longer leaves new weights next to the settings of an earlier one. Weights
+  without settings are not reloaded.
+- `GraphDataset` refuses the lags of the target that are not known at the forecast origin (`<target>_l0`,
+  `<target>_l-1`...).
+- `RollingTrainer(update="retrain")` refits every window. Without `force_training`, windows after the
+  second reloaded the previous weights. Overlapping windows no longer put test dates in the training set.
+- `torch` is limited to versions before 2.16, with which PyTorch Geometric 2.8.1 cannot be imported.
+- MinT ignores missing validation targets, which counted as zeros in the error variances.
+- `AdditiveGraphModel` averages its groups with `return_attention=True` too, and `GraphDataset` orders the
+  features by `feature_groups`, so that each group reads its own columns.
+- Dummy variables have the same columns in every split: the categories are those of the training split.
+  `GraphDataset` works without a `dummies` key.
+- `GraphBuilder`: `precision` weights grow with the partial correlation (they decreased with it);
+  `resiter` runs; a node variable listed in `dummies` is accepted.
+- `Aggregation`: the automatic learning rate of EWA and BOA is chosen on past blocks only. It was
+  chosen on the whole series, future included.
+- `model_confidence_set` returns the p-value of every model, instead of 1 for the models kept.
+- Edge explanations use the edge weights the model reads, and `explainer_reproducibility` compares every
+  pair of runs.
+- `load_kwargs` reads the `config.py` of the folder it is given, `update_config` works,
+  `lag_sequence_indices("load")` excludes `netload`, `build_adjacency_matrix` accepts isolated nodes, and
+  `GRAPHTOOLBOX_DEVICE` applies to the `Optimizer`, which no longer needs `lr` in the search space.
+
+### Added
+
+- `myGNN` warns once when the weights of the graph differ between edges and its convolution ignores them,
+  as SAGEConv does, or GATv2Conv without `edge_weight_as_attr=True`. `GraphDataset` warns, instead of
+  printing, when the graph file is missing and the identity graph replaces it. No forecast changes.
+- `GraphDataset.from_splits(data, **options)` returns the training, validation and test datasets, with the
+  scalers of the training split. The datasets are those of three separate calls, bit for bit.
+- `seed_time_uncertainty` (`graphtoolbox.evaluation`) gives the standard error of a metric averaged over
+  training seeds, or of the difference between two models, with the parts due to the seeds and to the test
+  period. The other tests treat the trained models as fixed.
+- `Trainer.cost` holds the number of parameters, the epochs, the training time, the time of one forecast and
+  the peak memory. It is stored with the checkpoint.
+- `save_result` and `stored_result` (`graphtoolbox.utils.reproducibility`), for scripts that skip finished
+  runs: a stored forecast is reused only if it was computed from the same graph, data and settings.
+  `examples/load/graph_sweep.py` uses them.
+- `DataClass` warns when the lags, which are shifts in rows, cross missing or repeated dates. `GraphDataset`
+  warns when a window contains an irregular time step or when the nodes do not have the same dates.
+- The settings stored with a checkpoint hold the versions of Python, PyTorch, PyTorch Geometric, NumPy and
+  GraphToolbox, the device and the number of CPU threads. Loading it in another environment gives a warning.
+- `llms.txt`, a guide for coding assistants. The test suite runs its code blocks.
+- `tests/test_adapter_equivalence.py` compares the 53 supported operators with direct PyG calls, and
+  `tests/test_safeguards.py` checks what the package prevents, signals or leaves to the user.
+- `GraphBuilder(reduce_method="target")` compares the target series of the nodes,
+  standardized per node. The default `"svd"`
+  compares the time averages of the features; it is unchanged, and its documentation now says so.
+
 ## 0.3.4 — 2026-12-03
 
 ### Added

@@ -1,0 +1,203 @@
+# GraphToolbox
+
+> Python package for forecasting time series observed on the nodes of a graph, built on PyTorch Geometric. The usual path is DataClass -> GraphDataset -> myGNN -> Trainer, then metrics, aggregation, significance tests and interpretability on the cached forecasts. Import name: `graphtoolbox`. The code blocks below follow each other in one script. The test suite runs them as written.
+
+## From the data to a forecast
+
+```python
+import os
+import numpy as np
+import pandas as pd
+from torch_geometric.nn import GCNConv
+from graphtoolbox.data import DataClass, GraphDataset
+from graphtoolbox.models import myGNN
+from graphtoolbox.training import Trainer
+from graphtoolbox.utils.reproducibility import set_seed
+
+H = 24                                                        # steps forecast at once
+
+# Long format: one row per date and node, a "date" column (string), regular steps.
+dates = pd.date_range("2020-01-01", "2020-04-30 23:00", freq="h")
+rng = np.random.default_rng(0)
+frame = pd.concat([pd.DataFrame({
+    "date": dates.strftime("%Y-%m-%d %H:%M:%S"), "station": s, "hour": dates.hour,
+    "wind": rng.normal(size=len(dates)),
+    "demand": 100 * (i + 1) + 10 * np.sin(2 * np.pi * dates.hour / 24) + rng.normal(size=len(dates))})
+    for i, s in enumerate(["a", "b", "c"])])
+os.makedirs("graphs/mine", exist_ok=True)
+np.savetxt("graphs/mine/W.txt", np.ones((3, 3)))              # graph_folder/<name>/W.txt, sorted node order
+
+data = DataClass(
+    frame[frame.date < "2020-04-01"], frame[frame.date >= "2020-04-01"],      # two DataFrames or two CSV paths
+    folder_config=".",
+    data_kwargs={
+        "node_var": "station",
+        "features_to_lag": {"demand": (1, H)},                # creates demand_l1 ... demand_l24
+        "computed_features": {"wind_sq": lambda d: d["wind"] ** 2},
+        "dummies": ["hour"],                                  # one-hot, list them in features_base too
+        "day_inf_train": "2020-01-01", "day_sup_train": "2020-03-01",         # start included, end excluded
+        "day_inf_val": "2020-03-01", "day_sup_val": "2020-04-01",
+        "day_inf_test": "2020-04-01", "day_sup_test": "2020-05-01"})
+
+options = dict(
+    dataset_kwargs={"features_base": ["wind", "wind_sq", "hour"] + [f"demand_l{k}" for k in range(1, H + 1)],
+                    "target_base": "demand", "adj_matrix": "mine"},
+    graph_folder="graphs", out_channels=H)
+train, val, test = GraphDataset.from_splits(data, **options)  # one min-max scaler per node, fitted on train
+
+set_seed(0)                                                   # before the model: weights are drawn at construction
+model = myGNN(in_channels=train.num_node_features, num_layers=2, hidden_channels=32, out_channels=H,
+              conv_class=GCNConv)
+trainer = Trainer(model, train, val, test, batch_size=8, model_kwargs={"lr": 1e-3, "num_epochs": 5},
+                  reconcile=False)
+pred, target = trainer.train(patience=3, force_training=True, saving_directory="checkpoints/run")[:2]
+# pred, target: tensors [nodes, time], original units, nodes in the order of test.nodes
+val_pred = trainer.predict(val)                               # same layout, compare with val.Y_node
+
+T = pred.shape[1]
+out = pd.concat([pd.DataFrame({
+    "date": test.dataframe.loc[test.dataframe["station"] == node, "date"].iloc[:T].to_numpy(),
+    "station": node, "prediction": pred[i].numpy()}) for i, node in enumerate(test.nodes)])
+```
+
+## Rules that avoid errors
+
+- `model_kwargs` must contain `num_epochs`, even when `num_epochs` is passed to `train()`.
+- `Trainer` reconciles by default (`reconcile=True`, MinT with a fitted top-level model). Pass `reconcile=False` for the raw forecasts of the model.
+- `train()` reloads an existing checkpoint. Pass `force_training=True` to retrain. It restores the epoch with the lowest validation loss.
+- A checkpoint in `saving_directory` is refused with a ValueError when the values of the graph, of the training data or of the validation data changed, or when it was written before 0.3.5. `allow_unverified=True` loads it anyway, for example to forecast new data with stored weights. Another environment (versions, device, number of threads) only gives a warning.
+- Call `set_seed` before each model. The seed is stored with the checkpoint, so that another seed trains another model in the default folder. Several models built after a single `set_seed` have the same recorded seed: the second would reload the first.
+- `trainer.cost` gives the parameters, epochs, training seconds, milliseconds per forecast and peak memory of the process, also stored with the checkpoint. Train each model in its own process to compare memory on CPU.
+- A script that skips finished runs must not test the existence of the file only: `stored_result(path, key)` and `save_result(path, forecast, key)` of `graphtoolbox.utils.reproducibility` compare what it was computed from.
+- A dataset is cut into consecutive windows of `out_channels` steps. The features of a window are those of its first step, the targets are its `out_channels` steps. Each split must therefore start at a forecast origin and have no gap inside a window. A gap inside a window, or nodes with different dates, gives a warning. The start is not checked.
+- Lags are shifts in rows within each node. With the features read at the first step t of the window, `(1, H)` gives the last H values before t. A negative lag gives a future value: use it for a covariate known in advance. For the target, a lag of 0 or less raises a ValueError. A missing or repeated row shifts the lags that cross it, with a warning. `{"wind": (-(H - 1), -1)}` creates `wind_l-23` ... `wind_l-1`.
+- A covariate that varies inside the window is seen only at its first step unless its negative lags are added to `features_base`.
+- Lags are computed over the training and test frames together, so the first test window sees the end of the training frame.
+- The device is CUDA, then MPS, then CPU. On graphs of a few dozen nodes CPU is usually faster: set the environment variable `GRAPHTOOLBOX_DEVICE=cpu` before the import.
+
+## What each convolution reads from the graph
+
+- The topology (which edges exist) is read by every convolution. The weights of `W.txt` are read by some only: GCNConv, GraphConv, ChebConv, TAGConv, SGConv, SSGConv, APPNP, GCN2Conv, ARMAConv, GatedGraphConv, LEConv, LGConv, MixHopConv and SimpleConv.
+- Operators with an edge attribute (GATConv, GATv2Conv, TransformerConv, GINEConv, NNConv, PNAConv...) receive the constant 1 by default. Pass `edge_weight_as_attr=True` to `myGNN` to give them the weights.
+- The others (SAGEConv, GINConv, EdgeConv...) never use the weights.
+- A warning appears when the weights differ between edges and the convolution ignores them. On a complete graph, `W.txt` then has no effect at all.
+
+## Several models, metrics and online aggregation
+
+```python
+from torch_geometric.nn import GATv2Conv, SAGEConv
+from graphtoolbox.aggregation import Aggregation
+from graphtoolbox.training import MAPE, RMSE
+
+models, forecasts = {}, {"GCN": pred}
+for name, conv, options_conv in [("GATv2", GATv2Conv, {"heads": 4, "edge_weight_as_attr": True}), ("SAGE", SAGEConv, {})]:
+    set_seed(0)
+    models[name] = myGNN(train.num_node_features, 2, 32, H, conv_class=conv, **options_conv)
+    trainer = Trainer(models[name], train, val, test, 8, model_kwargs={"lr": 1e-3, "num_epochs": 5}, reconcile=False)
+    forecasts[name] = trainer.train(patience=3, force_training=True, saving_directory=f"checkpoints/{name}")[0]
+
+y = target.sum(0).numpy()                                     # total over the nodes, one value per time step
+total = {name: p.sum(0).numpy() for name, p in forecasts.items()}
+scores = {name: (RMSE(p, y), 100 * MAPE(p, y)) for name, p in total.items()}         # metric(forecast, observation)
+
+experts = np.column_stack(list(total.values()))               # [time, models]
+agg = Aggregation("MLpol").run(experts, y, block_size=H)      # weights fixed within a block, then updated
+total["MLpol"], weights = agg.prediction_, agg.weights_       # weights: [time, models]
+```
+
+- `block_size` must be the number of steps forecast at once. With the default 1, the weights of a step use the observation of the previous step, which a forecast issued one day ahead does not have.
+- MLpol has no parameter to set. "EWA" and "BOA" are the other online rules, "uniform" is the plain average, and "best" is the best expert in hindsight, a reference that is not a forecast.
+- To aggregate node by node, run one `Aggregation` per row of the forecasts, then sum.
+- MAPE is a fraction and divides by the observation: avoid it for targets close to zero.
+
+## Experimental validity
+
+The package does not enforce these points. They remain the responsibility of whoever writes the experiment.
+
+- Choose models, hyperparameters, graphs and the operators to report on the validation split. Use the test split once, for the final scores.
+- Keep the splits, features, graph, seeds and training settings fixed when comparing convolutions.
+- Build a data-driven graph on the training period, and keep the period with the file. `GraphBuilder` reads the training split only, but a `W.txt` made elsewhere is not checked.
+- A missing `W.txt` is replaced by the identity graph, with a warning: check that the file exists.
+- The target listed as a feature gives a warning, and its lags of 0 or less are refused. Future values of the target under another name (a computed feature, a renamed column) are not detected.
+- The number of CPU threads changes the forecasts even with the same seed. Fix it with `torch.set_num_threads` in a study. It is stored with each checkpoint.
+
+## Significance of the differences
+
+```python
+from graphtoolbox.evaluation import bootstrap_table, diebold_mariano, model_confidence_set, pairwise_dm
+
+dm = diebold_mariano(total["MLpol"], total["GCN"], y, h=H, names=("MLpol", "GCN"))
+print(dm.better, dm.pvalue)                                   # mean_loss_diff < 0: the first forecast is better
+pairs = pairwise_dm(total, y, h=H)                            # DataFrames pairs["statistic"], pairs["pvalue_adjusted"] (Holm)
+intervals = bootstrap_table(total, y, metric="rmse", block_len=H, n_boot=200)
+mcs = model_confidence_set(total, y, alpha=0.1, block_len=H, n_boot=200)
+print(mcs.included, mcs.pvalues)
+```
+
+- These functions compare forecasts of one series over time, for example the total. Pass 1-D arrays in time order.
+- `h` sets the number of autocovariances to `h - 1`. Use at least the number of steps forecast at once, and more when the errors stay correlated from one day to the next. The default `h=1` ignores this correlation.
+- These tests treat the trained models as fixed. To include the variability between training seeds, stack the forecasts of each model as `[seeds, time]` and call `seed_time_uncertainty(a, y, b, block_len=7 * H)` from the same module: difference of the mean metrics (negative when `a` is better), `se_seed`, `se_time`, interval and p-value. Use `n_boot=2000` in a real study, and blocks of several days (`block_len=7 * H`): blocks of one day underestimate the standard errors.
+
+## Interpretability
+
+```python
+from graphtoolbox.interpretability import (attention_by_snapshot, neighbourhood_deviation, occlusion_influence,
+                                           target_unit_scale)
+
+alpha, edges = attention_by_snapshot(models["GATv2"], test)   # [snapshots, layers, edges], [2, edges]
+deviation = neighbourhood_deviation(alpha[:, 0], edges)       # 0 = uniform attention over the neighbors
+scale = target_unit_scale(train.scalers_target, train.nodes)
+influence = occlusion_influence(models["GATv2"], test, node_scale=scale)       # [snapshots, receiver, sender], target units
+```
+
+- Attention requires a convolution that returns attention weights, such as GATConv, GATv2Conv or TransformerConv. Occlusion works with every convolution.
+- Neither is causal. Attention is a weight inside the model, occlusion measures how the forecast changes when the inputs of a node are replaced by their mean.
+
+The effect of each feature comes from an additive model, whose forecast is a sum of contributions of feature groups. The groups are declared in `dataset_kwargs`:
+
+```python
+from graphtoolbox.interpretability import additive_ale_from_dataset
+from graphtoolbox.models import AdditiveGraphModel
+
+groups = {"weather": ["wind", "wind_sq"], "calendar": ["hour"], "past": [f"demand_l{k}" for k in range(1, H + 1)]}
+additive = {**options, "dataset_kwargs": {**options["dataset_kwargs"], "feature_groups": groups}}
+g_train, g_val, g_test = GraphDataset.from_splits(data, **additive)
+set_seed(0)
+gam = AdditiveGraphModel(g_train.feature_group_dims, num_layers=1, hidden_channels=32, out_channels=H, conv_class=GCNConv)
+trainer = Trainer(gam, g_train, g_val, g_test, 8, model_kwargs={"lr": 1e-3, "num_epochs": 5}, reconcile=False)
+contributions = trainer.train(patience=3, force_training=True, saving_directory="checkpoints/gam")[-1]     # dict group -> [nodes, time]
+ale = additive_ale_from_dataset(gam, g_test, "wind")          # keys: edges, ale [horizon, edges], importance, group
+```
+
+## Building the graph, tuning, updating
+
+```python
+from graphtoolbox.data import GraphBuilder
+from graphtoolbox.optim import Optimizer
+from graphtoolbox.training import RollingTrainer
+
+W = GraphBuilder(train, val, test, reduce_method="target", folder_config=None).build_graph("correlation")   # [nodes, nodes] tensor
+os.makedirs("graphs/correlation", exist_ok=True)
+np.savetxt("graphs/correlation/W.txt", W.numpy())             # now available as adj_matrix="correlation"
+
+search = Optimizer(myGNN, train, val, out_channels=H, conv_class=GCNConv, num_epochs=5, seed=0,
+                   optim_kwargs={"num_layers": (1, 2), "hidden_channels": (16, 32), "lr": (1e-4, 1e-2)})
+search.optimize(n_trials=2)                                   # scored on the validation set
+best = search.study.best_params
+
+rolling = RollingTrainer(train, val, test, myGNN,
+                         model_kwargs=dict(in_channels=train.num_node_features, num_layers=1, hidden_channels=16,
+                                           out_channels=H, conv_class=GCNConv),
+                         window_size=10 * H, step_size=10 * H, batch_size=8, reconcile=False, num_epochs_initial=2,
+                         num_epochs_update=1, trainer_kwargs={"lr": 1e-3, "force_training": True})
+windows = rolling.run()                                       # list of dicts with "preds" and "targets", [nodes, window]
+```
+
+- `GraphBuilder` algorithms: "space" (needs `df_pos`, a DataFrame with LONGITUDE and LATITUDE in the sorted order of the nodes, defined in the `config.py` of `folder_config`), "correlation", "precision", "dtw", "gl3sr". `folder_config=None` skips this file for the others. Data-driven graphs must be computed on the training period only.
+- The search also draws the graph among the folders of `graph_folder`.
+
+## Other models
+
+- Convolution: any class of `torch_geometric.nn.conv` that `ConvAdapter` supports, with its options in `conv_kwargs`, for example `myGNN(..., conv_class=ChebConv, conv_kwargs={"K": 2})`. An unknown option raises a TypeError.
+- Attention: `heads=4` with `hidden_channels=64` gives 4 heads of 16 channels, so 64 is the total width.
+- Recurrent cell of PyTorch Geometric Temporal: `TemporalGNN.from_features(train.features, GConvGRU, hidden_channels=64, out_channels=H, target="demand", cell_kwargs={"K": 2})`, from `graphtoolbox.models`. It is trained by the same `Trainer`.

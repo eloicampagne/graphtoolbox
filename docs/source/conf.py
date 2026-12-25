@@ -11,7 +11,7 @@ project = 'GraphToolbox'
 copyright = '2025–2026, Eloi Campagne'
 author = 'Eloi Campagne'
 version = '0.3'
-release = '0.3.3'
+release = '0.3.5'
 
 # -- General configuration ---------------------------------------------------
 extensions = [
@@ -50,52 +50,52 @@ html_title = f"GraphToolbox {release}"
 
 html_theme_options = {
     "announcement": (
-        f"GraphToolbox {release}: MinT with a shrunk error covariance, daily online updates, "
-        "attention matched to edges. "
+        f"GraphToolbox {release}: datasets built from DataFrames, compact feature store, "
+        "half the memory to build the datasets. "
         "<a href='https://github.com/EDF-Lab/GraphToolbox/blob/main/CHANGELOG.md'>Changelog</a>"
     ),
-    # Palette of eloicampagne.fr: warm paper, ink, olive links, brown accents; a warm dark variant.
+    # Palette of eloicampagne.fr: blue-gray paper, ink, olive links, brown accents; a slate dark variant.
     "light_css_variables": {
         "font-stack": '"Crimson Pro", Georgia, serif',
         "font-stack--headings": '"Crimson Pro", Georgia, serif',
-        "color-foreground-primary": "#2E2E2E",
-        "color-foreground-secondary": "rgba(46, 46, 46, 0.68)",
-        "color-background-primary": "#F5F0E7",
-        "color-background-secondary": "#EFE7DA",
-        "color-background-hover": "rgba(139, 94, 60, 0.08)",
-        "color-background-border": "rgba(139, 94, 60, 0.18)",
+        "color-foreground-primary": "#222222",
+        "color-foreground-secondary": "rgba(34, 34, 34, 0.66)",
+        "color-background-primary": "#EAEEF2",
+        "color-background-secondary": "#E1E6EB",
+        "color-background-hover": "rgba(30, 45, 65, 0.07)",
+        "color-background-border": "rgba(30, 45, 65, 0.15)",
         "color-brand-primary": "#8B5E3C",
         "color-brand-content": "#607D3B",
         "color-brand-visited": "#607D3B",
-        "color-sidebar-background": "#EFE7DA",
+        "color-sidebar-background": "#E1E6EB",
         "color-sidebar-link-text--top-level": "#8B5E3C",
-        "color-code-background": "#FFFDF9",
-        "color-inline-code-background": "rgba(139, 94, 60, 0.06)",
+        "color-code-background": "#FAFBFC",
+        "color-inline-code-background": "rgba(30, 45, 65, 0.06)",
         "color-highlighted-background": "rgba(96, 125, 59, 0.15)",
         "color-announcement-background": "#8B5E3C",
-        "color-announcement-text": "#F5F0E7",
+        "color-announcement-text": "#EAEEF2",
         "color-api-name": "#8B5E3C",
         "color-api-pre-name": "#607D3B",
     },
     "dark_css_variables": {
         "font-stack": '"Crimson Pro", Georgia, serif',
         "font-stack--headings": '"Crimson Pro", Georgia, serif',
-        "color-foreground-primary": "#E9E2D6",
-        "color-foreground-secondary": "rgba(233, 226, 214, 0.7)",
-        "color-background-primary": "#1E1A15",
-        "color-background-secondary": "#191510",
-        "color-background-hover": "rgba(201, 148, 106, 0.12)",
-        "color-background-border": "rgba(201, 148, 106, 0.22)",
+        "color-foreground-primary": "#E3E7EC",
+        "color-foreground-secondary": "rgba(227, 231, 236, 0.7)",
+        "color-background-primary": "#171B20",
+        "color-background-secondary": "#12161A",
+        "color-background-hover": "rgba(150, 170, 195, 0.12)",
+        "color-background-border": "rgba(150, 170, 195, 0.22)",
         "color-brand-primary": "#C9946A",
         "color-brand-content": "#A3BE78",
         "color-brand-visited": "#A3BE78",
-        "color-sidebar-background": "#191510",
+        "color-sidebar-background": "#12161A",
         "color-sidebar-link-text--top-level": "#C9946A",
-        "color-code-background": "#26211B",
-        "color-inline-code-background": "rgba(201, 148, 106, 0.1)",
+        "color-code-background": "#1E2329",
+        "color-inline-code-background": "rgba(150, 170, 195, 0.1)",
         "color-highlighted-background": "rgba(163, 190, 120, 0.2)",
         "color-announcement-background": "#5E3F28",
-        "color-announcement-text": "#F5F0E7",
+        "color-announcement-text": "#EAEEF2",
         "color-api-name": "#C9946A",
         "color-api-pre-name": "#A3BE78",
     },

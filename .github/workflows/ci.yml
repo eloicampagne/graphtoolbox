@@ -30,7 +30,7 @@ jobs:
 
       - name: Install CPU-only PyTorch
         # Avoids pulling the large CUDA build on the runner.
-        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+        run: pip install "torch<2.16" --index-url https://download.pytorch.org/whl/cpu
 
       - name: Install package with dev extras
         run: pip install -e ".[dev]" pytest-cov

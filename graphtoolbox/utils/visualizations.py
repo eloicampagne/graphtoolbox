@@ -52,7 +52,7 @@ def plot_losses(num_epochs, train_losses, val_losses, start_epoch=0):
     plt.plot(epochs, train_losses, label='train')
     plt.plot(epochs, val_losses, label='valid')
     plt.xlabel('Number of epochs')
-    plt.ylabel('RMSE (MW)')
+    plt.ylabel('Loss (scaled targets)')
     plt.legend()
     plt.show()
 

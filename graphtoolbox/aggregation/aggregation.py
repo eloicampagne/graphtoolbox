@@ -100,9 +100,9 @@ class Aggregation:
         Loss used both to evaluate experts and to drive the weight updates.
     learning_rate : float or None, default None
         Learning rate ``eta`` for ``"EWA"`` and ``"BOA"``. When ``None`` and
-        observations are provided, it is calibrated automatically by replaying
-        the sequence over a logarithmic grid and keeping the value with the
-        lowest cumulative loss (see :attr:`learning_rate_`). Ignored by
+        observations are provided, each block is forecast with the value of a
+        logarithmic grid that has the lowest cumulative loss over the earlier
+        blocks; :attr:`learning_rate_` is the value selected at the end. Ignored by
         ``"MLpol"``, ``"uniform"`` and ``"best"``.
     gradient : bool, default True
         If ``True``, updates use the linearised (gradient) pseudo-loss
@@ -222,9 +222,12 @@ class Aggregation:
             w[int(np.argmin(per_expert))] = 1.0
             return self._run_static(X, yv, w)
 
-        eta = self._resolve_learning_rate(X, yv, block_size)
-        self.learning_rate_ = eta
-        weights, preds = self._run_sequential(X, yv, eta, block_size)
+        if self.model in ("EWA", "BOA") and self.learning_rate is None:
+            weights, preds, eta = self._run_calibrated(X, yv, block_size)
+        else:
+            eta = None if self.learning_rate is None else float(self.learning_rate)
+            weights, preds = self._run_sequential(X, yv, eta, block_size)
+        self.learning_rate_ = eta if self.model in ("EWA", "BOA") else None
 
         self.weights_ = weights
         self.prediction_ = preds
@@ -489,24 +492,31 @@ class Aggregation:
             )
         return float(self._eta)
 
-    def _resolve_learning_rate(self, X: np.ndarray, yv: np.ndarray,
-                               block_size: int = 1) -> Optional[float]:
-        """Return the learning rate to use, calibrating on a grid if needed."""
-        if self.model not in ("EWA", "BOA"):
-            return None
-        if self.learning_rate is not None:
-            return float(self.learning_rate)
-        # Grid calibration by sequential replay, keeping the lowest cumulative loss.
-        scale = max(np.ptp(X), np.ptp(yv), 1e-8)
+    def _run_calibrated(self, X: np.ndarray, yv: np.ndarray, block_size: int = 1):
+        """
+        Replay EWA or BOA with a learning rate chosen online.
+
+        Every rate of a logarithmic grid is replayed. A block is forecast with the rate whose
+        cumulative loss over the earlier blocks is lowest, and the grid is scaled on the first
+        block, whose weights are the prior whatever the rate: no forecast depends on an
+        observation of its own block or of a later one.
+
+        Returns (weights [T, K], preds [T], rate selected after the last block).
+        """
+        b = min(block_size, len(yv))
+        scale = max(float(np.max(np.abs(X[:b] - yv[:b, None]))), float(np.ptp(X[:b])), 1e-8)
         base = 1.0 / (scale ** 2 if self.loss == "square" else scale)
-        grid = base * np.logspace(-3, 3, 13)
-        best_eta, best_loss = grid[0], np.inf
-        for eta in grid:
-            _, preds = self._run_sequential(X, yv, float(eta), block_size)
-            cum = float(_loss(preds, yv, self.loss).sum())
-            if cum < best_loss:
-                best_loss, best_eta = cum, float(eta)
-        return best_eta
+        grid = base * np.logspace(-4, 4, 17)
+        runs = [self._run_sequential(X, yv, float(eta), block_size) for eta in grid]
+        cum = np.cumsum([_loss(p, yv, self.loss) for _, p in runs], axis=1)     # [G, T]
+        weights, preds = np.empty(X.shape), np.empty(len(yv))
+        for s in range(0, len(yv), block_size):
+            e = min(s + block_size, len(yv))
+            g = int(np.argmin(cum[:, s - 1])) if s else 0
+            weights[s:e], preds[s:e] = runs[g][0][s:e], runs[g][1][s:e]
+        eta = float(grid[int(np.argmin(cum[:, -1]))])
+        self._run_sequential(X, yv, eta, block_size)      # leaves the statistics of this rate
+        return weights, preds, eta
 
     def summary(self) -> Dict[str, float]:
         """

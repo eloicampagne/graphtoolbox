@@ -1,3 +1,4 @@
+import warnings
 import numpy as np
 import pandas as pd
 from typing import Any, Optional
@@ -75,7 +76,21 @@ def sub_df(df: pd.DataFrame, var_name: str, val: Any) -> pd.DataFrame:
     new_df = new_df[new_df[var_name] == val].reset_index(drop=True)
     return new_df
 
-def extract_dummies(df: pd.DataFrame, var_names: np.ndarray, inplace: bool = False) -> pd.DataFrame:
+def dummy_categories(df: pd.DataFrame, var_names: np.ndarray) -> dict:
+    """
+    Sorted categories of each categorical variable, to encode several frames alike.
+
+    Args:
+        df (pd.DataFrame): The reference frame, usually the training split.
+        var_names (np.ndarray): The categorical columns.
+
+    Returns:
+        dict: Column name -> index of its categories.
+    """
+    return {v: pd.Categorical(df[v]).categories for v in var_names}
+
+def extract_dummies(df: pd.DataFrame, var_names: np.ndarray, inplace: bool = False,
+                    categories: dict = None) -> pd.DataFrame:
     """
     Converts specified categorical variables in a DataFrame to dummy/indicator variables.
 
@@ -84,13 +99,27 @@ def extract_dummies(df: pd.DataFrame, var_names: np.ndarray, inplace: bool = Fal
         var_names (np.ndarray): An array of column names to be converted to dummy variables.
         inplace (bool): Add the dummies to `df` and delete `var_names` from it, without copying
             the other columns. For a frame the caller owns (DataClass passes its own splits).
+        categories (dict): Sorted categories of each variable, as `dummy_categories` returns them.
+            Every frame then gets the same columns, and a value outside the categories is coded
+            by zeros. By default the categories are those of `df`.
 
     Returns:
         pd.DataFrame: A DataFrame with the original columns, except `var_names`, followed by the
         dummy variables (`df` itself when `inplace`).
     """
     assert all(var_name in df.columns for var_name in var_names), "One or more column names in var_names are not in the DataFrame!"
-    dummies = [pd.get_dummies(df[var_name], prefix=var_name, drop_first=True, dtype=float) for var_name in var_names]
+    def encode(var_name):
+        values = df[var_name]
+        if categories is not None:
+            known = categories[var_name]
+            unseen = values[values.notna() & ~values.isin(known)].unique()
+            if len(unseen):
+                warnings.warn(f"'{var_name}' takes values absent from the reference split, coded by zeros: "
+                              f"{list(unseen)[:5]}")
+            values = pd.Series(pd.Categorical(values, categories=known), index=df.index)
+        return pd.get_dummies(values, prefix=var_name, drop_first=True, dtype=float)
+
+    dummies = [encode(var_name) for var_name in var_names]
     if inplace:
         for d in dummies:
             for col in d.columns:
@@ -100,3 +129,55 @@ def extract_dummies(df: pd.DataFrame, var_names: np.ndarray, inplace: bool = Fal
         return df
     # Same columns and order as before (kept columns, then dummies), built with a single copy.
     return pd.concat([df.drop(columns=var_names)] + dummies, axis=1)
+
+
+def _naive_times(dates) -> pd.DatetimeIndex:
+    """Dates as timestamps without time zone (converted to UTC when they have one)."""
+    return pd.DatetimeIndex(pd.to_datetime(pd.Series(np.asarray(dates)), utc=True)).tz_localize(None)
+
+
+def time_steps(dates) -> tuple:
+    """
+    Sorted distinct dates, and the positions where the step to the previous date is irregular.
+
+    A calendar frequency that pandas recognizes (hours, business days, months...) is regular.
+    Otherwise the regular step is the most frequent one.
+
+    Args:
+        dates: The dates, as strings or timestamps, with or without repetitions.
+
+    Returns:
+        tuple: (DatetimeIndex of the distinct dates, integer array of positions in it).
+    """
+    times = _naive_times(pd.unique(pd.Series(dates))).unique().sort_values()
+    if len(times) < 3 or pd.infer_freq(times) is not None:
+        return times, np.array([], dtype=int)
+    steps = np.diff(times.to_numpy())
+    values, counts = np.unique(steps, return_counts=True)
+    return times, np.flatnonzero(steps != values[counts.argmax()]) + 1
+
+
+def warn_irregular_lags(df: pd.DataFrame, node_var: str) -> None:
+    """
+    Warn when a lag, which is a shift in rows within a node, is not a shift in time.
+
+    Args:
+        df (pd.DataFrame): The frame the lags are computed on, all splits together.
+        node_var (str): The column of the nodes.
+    """
+    problems = []
+    twice = int(df.duplicated([node_var, 'date']).sum())
+    if twice:
+        problems.append(f"{twice} repeated (node, date) rows")
+    times, irregular = time_steps(df['date'])
+    if len(irregular):
+        problems.append(f"{len(irregular)} irregular time steps, the first between {times[irregular[0] - 1]} "
+                        f"and {times[irregular[0]]}")
+    known = df[[node_var, 'date']].drop_duplicates().groupby(node_var).size()
+    short = list(known.index[known < len(times)])
+    if short:
+        problems.append(f"dates missing for the nodes {short[:5]}{'...' if len(short) > 5 else ''}")
+    if problems:
+        warnings.warn("The lags are shifts in rows, and the rows are not regular in time: "
+                      + "; ".join(problems) + ". The lags that cross these rows are not the ones requested.",
+                      UserWarning, stacklevel=3)

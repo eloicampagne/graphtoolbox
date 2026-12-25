@@ -8,6 +8,8 @@ _SYMBOL_MODULES = {
     "bootstrap_metric": ".significance",
     "bootstrap_table": ".significance",
     "model_confidence_set": ".significance",
+    "seed_time_uncertainty": ".significance",
+    "UncertaintyResult": ".significance",
     "DMResult": ".significance",
     "BootstrapResult": ".significance",
     "MCSResult": ".significance",
