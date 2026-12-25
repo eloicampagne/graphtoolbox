@@ -11,52 +11,53 @@ results_*
 *.csv
 *.zip
 *.params
-examples/load/interpretability_regen/
-examples/load/latent_representations_mlp_gnn.npz
+paper/load/interpretability_regen/
+paper/load/latent_representations_mlp_gnn.npz
 
 # Keep only the paper outputs needed to reproduce tables and figures.
 # Working results and large checkpoints remain ignored.
-!examples/*/forecasts_paper/
-!examples/*/forecasts_paper/*.npz
-!examples/*/forecasts_paper/*.csv
-!examples/*/forecasts_paper/README.md
-!examples/load/results_identity_graph_ablation/
-!examples/load/results_identity_graph_ablation/*.pt
-!examples/load/results_identity_graph_ablation/*.csv
-!examples/netload/results_additive_netload/
-!examples/netload/results_additive_netload/*.csv
-!examples/netload/results_additive_netload/*.pdf
-!examples/results_cached_statistics/
-!examples/results_cached_statistics/*.csv
-!examples/results_cached_statistics/*.json
+!paper/*/forecasts_paper/
+!paper/*/forecasts_paper/*.npz
+!paper/*/forecasts_paper/*.csv
+!paper/*/forecasts_paper/README.md
+!paper/load/results_identity_graph_ablation/
+!paper/load/results_identity_graph_ablation/*.pt
+!paper/load/results_identity_graph_ablation/*.csv
+!paper/netload/results_additive_netload/
+!paper/netload/results_additive_netload/*.csv
+!paper/netload/results_additive_netload/*.pdf
+!paper/results_cached_statistics/
+!paper/results_cached_statistics/*.csv
+!paper/results_cached_statistics/*.json
 
-# Paper runners (examples/load/hpo_v030): scripts, configurations, JSON results, the region map and the two
+# Paper runners (paper/load/hpo_v030): scripts, configurations, JSON results, the region map and the two
 # timing tables are committed; forecasts, checkpoints and caches are rebuilt by the runners or attached to the
 # GitHub release.
-examples/load/hpo_v030/**/*.npz
-examples/load/hpo_v030/*.npy
-examples/load/hpo_v030/__pycache__/
-examples/load/hpo_v030/checkpoints*/
-examples/load/hpo_v030/additive_v030*/
-examples/load/hpo_v030/backup_47/
-examples/load/hpo_v030/cache_online/
-examples/load/hpo_v030/netload_v030/
-examples/load/hpo_v030/preds*/
-examples/load/hpo_v030/logs/
-examples/load/hpo_v030/graphs/
-!examples/load/hpo_v030/timing/
-!examples/load/hpo_v030/timing/timing_per_epoch.csv
-!examples/load/hpo_v030/footprint_v030.csv
-examples/load/kalman_*.npz
-examples/load/*.log
-examples/*/pred_*.npy
+paper/load/hpo_v030/**/*.npz
+paper/load/hpo_v030/*.npy
+paper/load/hpo_v030/__pycache__/
+paper/load/hpo_v030/checkpoints*/
+paper/load/hpo_v030/additive_v030*/
+paper/load/hpo_v030/backup_47/
+paper/load/hpo_v030/cache_online/
+paper/load/hpo_v030/netload_v030/
+paper/load/hpo_v030/preds*/
+paper/load/hpo_v030/logs/
+paper/load/hpo_v030/variance_out/xgb/
+paper/load/hpo_v030/graphs/
+!paper/load/hpo_v030/timing/
+!paper/load/hpo_v030/timing/timing_per_epoch.csv
+!paper/load/hpo_v030/footprint_v030.csv
+paper/load/kalman_*.npz
+paper/load/*.log
+paper/*/pred_*.npy
 
 # OS / editor cruft
 .DS_Store
 .ipynb_checkpoints/
 
 # Notebook de travail local (dataset 1825 jours)
-examples/netload/example_data1825.ipynb
+paper/netload/example_data1825.ipynb
 
 # Distribution / packaging
 bin/
