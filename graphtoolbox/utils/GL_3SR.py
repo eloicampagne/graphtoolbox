@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 
 import sys
-from cvxopt import matrix, solvers
 import numpy as np
 import networkx as nx
+
+from graphtoolbox._optional import require
 
 
 class FGL_3SR:
@@ -114,6 +115,7 @@ class FGL_3SR:
     def prepare_fit(self, Y):
         """ initialisation of all the variables
         """
+        solvers = require('cvxopt', 'gl3sr').solvers
         solvers.options['show_progress'] = False
 
         p = Y.shape[0]  # nb of nodes / dim of each signal
@@ -186,7 +188,8 @@ class FGL_3SR:
         c, G, h, A, b, primalstart = self.compute_constraints_Diag(
             self.alpha, self.X, self.H, self.trace)
 
-        sol = solvers.coneqp(matrix(self.gamma * I_p), c,
+        cvxopt = require('cvxopt', 'gl3sr')
+        sol = cvxopt.solvers.coneqp(cvxopt.matrix(self.gamma * I_p), c,
                              G, h, A=A, b=b, primalstart=primalstart)
         lbd_new = abs(np.array(sol['x']).ravel())
 
@@ -234,6 +237,7 @@ class FGL_3SR:
         """ compute the constraints for the linear (quadratic) program in Lambda
             starting point: complete graph
         """
+        matrix = require('cvxopt', 'gl3sr').matrix
         alpha, X, H = self.prepare_constraints(alpha, X, H)
         p = X.shape[0]
         if trace is None:

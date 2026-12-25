@@ -65,17 +65,30 @@
   the peak memory. It is stored with the checkpoint.
 - `save_result` and `stored_result` (`graphtoolbox.utils.reproducibility`), for scripts that skip finished
   runs: a stored forecast is reused only if it was computed from the same graph, data and settings.
-  `examples/load/graph_sweep.py` uses them.
+  `paper/load/graph_sweep.py` uses them.
 - `DataClass` warns when the lags, which are shifts in rows, cross missing or repeated dates. `GraphDataset`
   warns when a window contains an irregular time step or when the nodes do not have the same dates.
 - The settings stored with a checkpoint hold the versions of Python, PyTorch, PyTorch Geometric, NumPy and
   GraphToolbox, the device and the number of CPU threads. Loading it in another environment gives a warning.
-- `llms.txt`, a guide for coding assistants. The test suite runs its code blocks.
+- `llms.txt`, a guide for coding assistants. The test suite runs its code blocks, and the examples of the
+  README and of the documentation (`tests/test_docs.py`).
 - `tests/test_adapter_equivalence.py` compares the 53 supported operators with direct PyG calls, and
   `tests/test_safeguards.py` checks what the package prevents, signals or leaves to the user.
 - `GraphBuilder(reduce_method="target")` compares the target series of the nodes,
   standardized per node. The default `"svd"`
   compares the time averages of the features; it is unchanged, and its documentation now says so.
+
+### Changed
+
+- `pip install graphtoolbox` no longer installs `jupyter`, `optuna-dashboard`, `umap-learn` and `cvxopt`. The
+  extras `notebook`, `dashboard`, `umap` and `gl3sr` install them, and `baselines` installs statsmodels, XGBoost,
+  pyGAM and Chronos. A feature whose library is missing raises an error that names the extra. **Code that uses
+  `Optimizer.run_on_server`, `umap_analysis_attention`, `animate_grouped_attention` or the `gl3sr` graph
+  needs the matching extra.**
+- The scripts, configurations and stored forecasts of the paper move from `examples/` to `paper/`, and
+  `examples/` holds three notebooks: `load.ipynb`, `net_load.ipynb` and `pyg_comparison.ipynb`. The two first are
+  rewritten for this version. The former net-load notebook read temperatures in kelvins as degrees Celsius.
+- `LICENSE` holds the text of the GPL alone, which GitHub recognizes. `CITATION.cff` and `CONTRIBUTING.md` are new.
 
 ## 0.3.4 — 2026-12-03
 

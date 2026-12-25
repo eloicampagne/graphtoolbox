@@ -1,4 +1,3 @@
-from IPython.display import HTML
 import numpy as np
 from matplotlib.animation import FuncAnimation
 import matplotlib.pyplot as plt
@@ -6,8 +5,8 @@ import os
 import seaborn as sns
 from sklearn.decomposition import PCA
 import torch
-import umap
 
+from graphtoolbox._optional import require
 from graphtoolbox.interpretability.diagnostics import _attention_cache_tensor
 
 
@@ -277,6 +276,7 @@ def animate_grouped_attention(
         print(f"GIF saved at: {os.path.abspath(gif_path)}")
 
     plt.close(fig)
+    HTML = require('IPython.display', 'notebook').HTML
     return HTML(anim.to_jshtml())
 
 def pca_analysis_attention(
@@ -447,7 +447,7 @@ def umap_analysis_attention(
     elif len(all_attentions.shape) == 2:
         att_flat = all_attentions
 
-    reducer = umap.UMAP(
+    reducer = require('umap', 'umap').UMAP(
         n_neighbors=n_neighbors,
         min_dist=min_dist,
         n_components=n_components,

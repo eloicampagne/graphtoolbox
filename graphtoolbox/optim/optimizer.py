@@ -4,7 +4,7 @@ from graphtoolbox.utils.reproducibility import set_seed, loader_generator
 import inspect
 import warnings
 import optuna
-from optuna_dashboard import run_server
+from graphtoolbox._optional import require
 from torch_geometric.loader import DataLoader as PyGDataLoader
 from torch_geometric.nn.conv import GATConv
 from tqdm import tqdm
@@ -412,7 +412,7 @@ class Optimizer():
         """
         Launch an interactive Optuna dashboard to visualize study results.
 
-        Requires that `optimize()` has already been executed.
+        Requires that `optimize()` has already been executed, and the `dashboard` extra.
 
         Raises
         ------
@@ -420,6 +420,6 @@ class Optimizer():
             If called before the optimization is completed.
         """
         if self.is_optimized:
-            run_server(self.storage)
+            require('optuna_dashboard', 'dashboard').run_server(self.storage)
         else:
             print('You need to optimize your model first!')

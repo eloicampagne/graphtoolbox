@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -11,6 +11,8 @@ authors = [
     { name = "Eloi Campagne", email = "eloi.campagne@gmail.com" }
 ]
 license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+keywords = ["graph neural networks", "time series forecasting", "electricity load", "PyTorch Geometric"]
 requires-python = ">=3.10"
 
 dependencies = [
@@ -29,14 +31,13 @@ dependencies = [
     "fastdtw",
     "torch-geometric",
     "tqdm",
-    "cvxopt",
     "optuna",
-    "optuna-dashboard",
-    "jupyter",
-    "umap-learn",
 ]
 
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -56,6 +57,16 @@ include = ["graphtoolbox*"]
 # Python version, so it is kept out of the core dependencies; install with
 # `pip install GraphToolbox[maps]` when you need those plots.
 maps = ["basemap"]
+# Optuna dashboard (`Optimizer.run_on_server`).
+dashboard = ["optuna-dashboard"]
+# UMAP projection of the attention weights (`umap_analysis_attention`).
+umap = ["umap-learn"]
+# Graph learned by GL-3SR (`GraphBuilder`, algorithm "gl3sr").
+gl3sr = ["cvxopt"]
+# Baselines of `graphtoolbox.models.baseline` that rely on other libraries.
+baselines = ["statsmodels", "xgboost", "pygam", "chronos-forecasting"]
+# Notebooks of `examples/`, and the animated attention matrices.
+notebook = ["jupyter"]
 dev = ["pytest", "pytest-cov", "black", "flake8", "mypy"]
 docs = [
     "sphinx",
@@ -66,15 +77,16 @@ docs = [
     "sphinx-design",
 ]
 
+[tool.pytest.ini_options]
+minversion = "7"
+testpaths = ["tests"]
+
 [tool.black]
 line-length = 88
-target-version = ["py39"]
-
-[tool.flake8]
-max-line-length = 88
-ignore = ["E203", "W503"]
 
 [project.urls]
 Homepage = "https://eloicampagne.fr/graphtoolbox"
 Repository = "https://github.com/EDF-Lab/GraphToolbox"
 Documentation = "https://eloicampagne.fr/graphtoolbox"
+Changelog = "https://github.com/EDF-Lab/GraphToolbox/blob/main/CHANGELOG.md"
+Issues = "https://github.com/EDF-Lab/GraphToolbox/issues"

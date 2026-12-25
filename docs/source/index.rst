@@ -53,8 +53,9 @@ Features
    node by node, following the rules of the ``opera`` package.
 
 :doc:`Evaluation <_autosummary/graphtoolbox.evaluation>`
-   Diebold-Mariano tests with Holm correction, moving-block bootstrap and Model Confidence
-   Set, computed on cached forecasts.
+   Diebold-Mariano tests with Holm correction, moving-block bootstrap, Model Confidence Set,
+   and the uncertainty due to the training seeds and the test period together, computed on
+   cached forecasts.
 
 :doc:`Interpretability <_autosummary/graphtoolbox.interpretability>`
    Attention matched to edges, occlusion influence, accumulated local effects, and maps of
@@ -131,7 +132,8 @@ The figures below come from the benchmark on French regional load and net-load o
 Installation
 ------------
 
-Clone the repository and install the package and dependencies:
+Install the package from `PyPI <https://pypi.org/project/graphtoolbox/>`_ with ``pip install graphtoolbox``,
+or the development version from source:
 
 .. code-block:: bash
 
@@ -139,14 +141,25 @@ Clone the repository and install the package and dependencies:
    cd GraphToolbox
    pip install .
 
-To unlock the full set of supported convolutions, install the optional PyTorch Geometric extensions that match your PyTorch and platform versions. Replace ``${TORCH}`` and ``${CUDA}`` with the appropriate values (e.g. ``2.5.1`` and ``cpu``):
+PyTorch is limited to versions before 2.16, which PyTorch Geometric 2.8.1 does not support.
+
+Some features need a library that is installed on demand, for instance with ``pip install "graphtoolbox[maps,umap]"``:
+
+- ``maps``: geographic maps (``basemap``, a deprecated package)
+- ``umap``: UMAP projection of the attention weights
+- ``dashboard``: Optuna dashboard, ``Optimizer.run_on_server``
+- ``gl3sr``: graph learned by GL-3SR in ``GraphBuilder``
+- ``baselines``: SARIMAX, XGBoost, GAM and Chronos baselines
+- ``notebook``: Jupyter, for the notebooks of ``examples/``
+
+To unlock the full set of supported convolutions, install the optional PyTorch Geometric extensions that match your PyTorch and platform versions, when a wheel exists for them. Replace ``${TORCH}`` and ``${CUDA}`` with the appropriate values (e.g. ``2.9.0`` and ``cpu``):
 
 .. code-block:: bash
 
-   pip install torch-scatter torch-sparse torch-cluster torch-spline-conv \
+   pip install pyg-lib torch-scatter torch-sparse torch-cluster torch-spline-conv \
        -f https://data.pyg.org/whl/torch-${TORCH}+${CUDA}.html
 
-Without these packages, DynamicEdgeConv, GravNetConv, XConv, PANConv, and SplineConv are unavailable. FusedGATConv additionally requires ``dgNN``, which is not available on all platforms.
+Without these packages, DynamicEdgeConv, GravNetConv, XConv, PANConv, and SplineConv are unavailable. With PyTorch Geometric 2.8, PANConv needs ``torch-sparse`` and the four others need ``pyg-lib`` 0.6 or later. FusedGATConv additionally requires ``dgNN``, which is not available on all platforms.
 
 Convolutions
 ------------
@@ -237,7 +250,7 @@ Usage
 -----
 
 A GATv2 forecasting the next 48 half-hours of regional load on the DTW graph, reconciled with a
-national XGBoost forecast:
+national ridge forecast (``top_level_model="xgb"`` uses XGBoost, installed separately):
 
 .. code-block:: python
 
@@ -246,6 +259,7 @@ national XGBoost forecast:
    from graphtoolbox.data import DataClass, GraphDataset
    from graphtoolbox.models import myGNN
    from graphtoolbox.training import Trainer
+   from graphtoolbox.utils.reproducibility import set_seed
 
    data_kwargs = {
        "node_var": "Region",                    # one node per region
@@ -265,22 +279,100 @@ national XGBoost forecast:
                     data_kwargs=data_kwargs, folder_config=".")
    common = dict(data=data, dataset_kwargs=dataset_kwargs, out_channels=48,
                  graph_folder="../graph_representations")
-   train, val, test = GraphDataset.from_splits(**common)   # scalers fitted on the training split
+   train, val, test = GraphDataset.from_splits(**common)   # scalers fitted on train
 
+   set_seed(0)                              # before the model, which draws the weights
    model = myGNN(in_channels=train.num_node_features, num_layers=2, hidden_channels=64,
-                 out_channels=48, conv_class=GATv2Conv)   # any PyG convolution
+                 out_channels=48, conv_class=GATv2Conv,   # any PyG convolution
+                 heads=4, edge_weight_as_attr=True)       # GATv2 reads the graph weights
    trainer = Trainer(model=model, dataset_train=train, dataset_val=val, dataset_test=test,
                      batch_size=32, model_kwargs={"lr": 1e-3, "num_epochs": 300},
-                     reconcile=True, top_level_model="xgb")
-   pred, target, edge_index, edge_weight = trainer.train(patience=30, plot_loss=False)
+                     reconcile=True, top_level_model="ridge")
+   pred, target = trainer.train(patience=30)[:2]   # [nodes, time], original units
    trainer.evaluate()
+   print(trainer.cost)                      # parameters, epochs, time, memory
+
+Data and dates
+--------------
+
+Rows must follow each other at a regular step, because lags and windows count rows. Each window of
+``out_channels`` steps reads the features of its first step. A negative lag gives a future value: use it
+for a covariate known in advance, such as a weather forecast.
+
+- A lag of the target of 0 or less raises an error, since its value is not known at the forecast origin.
+- ``DataClass`` warns when lags cross missing or repeated dates, and ``GraphDataset`` warns when a window
+  contains an irregular step or when the nodes do not have the same dates.
+- Future values of the target under another name, in a computed feature for example, are not detected.
+
+What a convolution reads from the graph
+---------------------------------------
+
+Every convolution reads which edges exist. Only some read the weights of the graph, such as ``GCNConv``,
+``ChebConv`` or ``GraphConv``. Those that take an edge attribute (``GATConv``, ``GATv2Conv``,
+``TransformerConv``...) read the weights with ``edge_weight_as_attr=True`` and a constant otherwise.
+``SAGEConv`` and ``GINConv`` never use them. ``myGNN`` warns when the weights are ignored. A fully connected
+graph then carries no information, whatever its weights.
+
+Checkpoints and stored forecasts
+--------------------------------
+
+``train()`` reloads the checkpoint of an earlier training when it was obtained with the same model, seed,
+settings, graph and data. The graph and the data are compared by their values, so that a matrix rebuilt under
+the same name counts as another graph.
+
+- In the default folder, any difference starts a new training in a folder of its own.
+- In a folder given by ``saving_directory``, other data or another graph raise an error, and other settings
+  give a warning. ``allow_unverified=True`` loads the weights anyway, for instance to forecast new data.
+  ``force_training=True`` trains again.
+- The versions, the device and the number of threads are recorded, and a difference gives a warning. The number
+  of CPU threads changes the forecasts even with the same seed: fix it with ``torch.set_num_threads``.
+- Call ``set_seed`` before each model, because the weights are drawn when it is built.
+
+``trainer.cost`` gives the number of parameters, the epochs, the training time, the time of one forecast and the
+peak memory. On CPU the memory is that of the whole process, data included.
+
+A script that skips finished runs can compare what a forecast was computed from:
+
+.. code-block:: python
+
+   from graphtoolbox.utils.reproducibility import (
+       dataset_fingerprints, save_result, stored_result)
+
+   key = {**dataset_fingerprints(train, val, test), "model": model.init_config, "seed": 0}
+   # An error when the file was computed from something else.
+   if not stored_result("gatv2_s0.pt", key):
+       pred, target = trainer.train(patience=30)[:2]
+       save_result("gatv2_s0.pt", pred, key)
+
+Comparing models
+----------------
+
+The tests of ``graphtoolbox.evaluation`` compare forecasts of one series, for example the total over the nodes:
+
+.. code-block:: python
+
+   from graphtoolbox.evaluation import pairwise_dm, seed_time_uncertainty
+
+   # totals: {model: forecast [time]}, y: observations [time]
+   # h: at least the number of steps forecast at once
+   pairs = pairwise_dm(totals, y, h=48)
+   print(pairs["pvalue_adjusted"])                # Holm correction
+
+   # a, b: forecasts [seeds, time] of two models trained with several seeds
+   gap = seed_time_uncertainty(a, y, b)           # negative when a has the lower mean RMSE
+   print(gap.estimate, gap.se_seed, gap.se_time, gap.pvalue)
+
+``pairwise_dm``, ``bootstrap_table`` and ``model_confidence_set`` treat the trained models as fixed.
+``seed_time_uncertainty`` adds the variability between trainings. Blocks of one week (``block_len=336`` for
+half-hourly data) are safer than blocks of one day, which underestimate the standard errors when the errors of a
+day are strongly correlated. Choose the models on the validation split, and use the test split once.
 
 Reconciliation
 --------------
 
 MinT reconciliation makes the node forecasts sum to a forecast of their total,
 weighting each series by its errors on held-out data. With ``reconcile=True``,
-the ``Trainer`` fits a top-level model (``top_level_model="xgb"``, ``"ridge"``,
+the ``Trainer`` fits a top-level model (``top_level_model="ridge"`` by default, ``"xgb"``,
 ``"rf"`` or ``"gam"``) on the lags, the calendar and the national mean of the
 covariates, or takes an external forecast through ``top_forecasts_val`` and
 ``top_forecasts_test``. ``reconcile_covariance="diag"`` (default) weights the
@@ -289,9 +381,9 @@ covariance, shrunk toward its diagonal with the Schafer-Strimmer intensity.
 
 .. code-block:: python
 
-   trainer = Trainer(model=model, dataset_train=graph_dataset_train,
-                     dataset_val=graph_dataset_val, dataset_test=graph_dataset_test,
-                     batch_size=16, reconcile=True, top_level_model="xgb",
+   trainer = Trainer(model=model, dataset_train=train, dataset_val=val, dataset_test=test,
+                     batch_size=32, model_kwargs={"lr": 1e-3, "num_epochs": 300},
+                     reconcile=True, top_level_model="ridge",
                      reconcile_covariance="shrink")
 
 Cached forecasts can be reconciled without a model:
@@ -327,8 +419,7 @@ from one run of a scheduled job to the next.
 
    from graphtoolbox.training import OnlineForecaster
 
-   fc = OnlineForecaster(trainer.model, graph_dataset_train,
-                         pool=[graph_dataset_train, graph_dataset_val],
+   fc = OnlineForecaster(trainer.model, train, pool=[train, val],
                          replay_steps=10, replay_lr=1e-4, seed=0)
    for day in stream:                            # one block of 48 half-hours per day
        forecast = fc.forecast(day.covariates)     # columns: date, node, forecast
@@ -415,7 +506,7 @@ Baselines and interpretability
 Classical forecasting baselines are reusable from ``graphtoolbox.models.baseline``:
 per-slot ARIMA-X and GAM fitting, the covariate-conditioned LSTM, XGBoost,
 Chronos-Bolt and Chronos-2. Dataset assembly, the paper-specific formulas, and the
-pooled and per-node XGBoost and MLP baselines of the paper remain in ``examples``.
+pooled and per-node XGBoost and MLP baselines of the paper remain in ``paper``.
 
 ``graphtoolbox.interpretability`` exposes the attribution tools:
 ``attention_by_snapshot`` returns the attention of every layer and snapshot,
@@ -427,7 +518,7 @@ forecast when the inputs of another node are replaced by a baseline;
 ``plot_ale_group_importance`` renders grouped ALE diagnostics. The complete reproduction commands and cached
 output locations are listed in the `reproducibility guide`_.
 
-.. _reproducibility guide: https://github.com/eloicampagne/GraphToolbox/blob/main/examples/REPRODUCIBILITY.md
+.. _reproducibility guide: https://github.com/eloicampagne/GraphToolbox/blob/main/paper/REPRODUCIBILITY.md
 
 Changelog
 ---------
@@ -439,7 +530,8 @@ Release notes are maintained in the project `changelog`_.
 Contributing
 ------------
 
-Contributions are welcome! Please fork the repository and submit a pull request.
+Contributions are welcome. ``CONTRIBUTING.md``, at the root of the repository, explains how to set up the project
+and what a pull request needs.
 
 Special thanks to all contributors of the GraphToolbox project:
 
@@ -449,7 +541,7 @@ Special thanks to all contributors of the GraphToolbox project:
 License
 -------
 
-This project is licensed under the GPL License - see the ``LICENSE`` file for details.
+GraphToolbox is distributed under the GNU General Public License, version 3 or later. See the ``LICENSE`` file.
 
 
 Documentation

@@ -50,8 +50,8 @@ html_title = f"GraphToolbox {release}"
 
 html_theme_options = {
     "announcement": (
-        f"GraphToolbox {release}: datasets built from DataFrames, compact feature store, "
-        "half the memory to build the datasets. "
+        f"GraphToolbox {release}: operator options that were ignored are now applied, checkpoints are tied "
+        "to their graph, data and seed. "
         "<a href='https://github.com/EDF-Lab/GraphToolbox/blob/main/CHANGELOG.md'>Changelog</a>"
     ),
     # Palette of eloicampagne.fr: blue-gray paper, ink, olive links, brown accents; a slate dark variant.

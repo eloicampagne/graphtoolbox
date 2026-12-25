@@ -17,8 +17,9 @@ GraphToolbox is a Python framework on PyTorch Geometric for forecasting time ser
 - **Training**: `Trainer` (early stopping, forecasting metrics, MinT reconciliation), `Optimizer` for Optuna searches over the model and the graph, `RollingTrainer` for rolling refits or daily online updates of a trained model, and `OnlineForecaster` with `Trainer.predict` to forecast a data stream and update the model as observations arrive.
 - **Reconciliation**: MinT combines the node forecasts with a forecast of their total, fitted by the framework or supplied by the user, with a diagonal or a shrunk full error covariance (`graphtoolbox.training.reconciliation`).
 - **Aggregation**: online expert aggregation (MLpol, EWA, BOA) across architectures or seeds, on the total or node by node (`graphtoolbox.aggregation`).
-- **Evaluation**: Diebold-Mariano tests with Holm correction, moving-block bootstrap and Model Confidence Set, on cached forecasts (`graphtoolbox.evaluation`).
+- **Evaluation**: Diebold-Mariano tests with Holm correction, moving-block bootstrap, Model Confidence Set, and the uncertainty due to the training seeds and the test period together, on cached forecasts (`graphtoolbox.evaluation`).
 - **Interpretability**: attention matched to edges, occlusion influence, accumulated local effects, and maps of edge attributions (`graphtoolbox.interpretability`).
+- **Reproducibility**: a checkpoint is reloaded only for the same graph, data, model and seed, and records the software versions, the number of threads and the cost of its training. Lags of the target that are not known at the forecast origin are refused, and irregular dates are signalled.
 - **Baselines**: ARIMA-X, GAM, LSTM, XGBoost, Chronos-Bolt and Chronos-2 (`graphtoolbox.models.baseline`).
 
 ## Convolutions 
@@ -76,24 +77,35 @@ cd GraphToolbox
 pip install .
 ```
 
-The geographic-map figures rely on the deprecated `basemap` package, which is kept out of the core dependencies; install it on demand with `pip install graphtoolbox[maps]`.
+PyTorch is limited to versions before 2.16, which PyTorch Geometric 2.8.1 does not support.
+
+Some features need a library that is installed on demand, for instance with `pip install "graphtoolbox[maps,umap]"`:
+
+| Extra | Feature |
+|---|---|
+| `maps` | geographic maps (`basemap`, a deprecated package) |
+| `umap` | UMAP projection of the attention weights |
+| `dashboard` | Optuna dashboard, `Optimizer.run_on_server` |
+| `gl3sr` | graph learned by GL-3SR in `GraphBuilder` |
+| `baselines` | SARIMAX, XGBoost, GAM and Chronos baselines |
+| `notebook` | Jupyter, for the notebooks of `examples/` |
 
 ### GPU support
 
 GraphToolbox runs on CPU, CUDA, or Apple MPS and selects the device automatically at run time (CUDA first, then MPS, then CPU). Override it with the `GRAPHTOOLBOX_DEVICE` environment variable or `graphtoolbox.training.set_device(...)`. Note that `pip install graphtoolbox` does **not** pin a CUDA build: it installs the default PyTorch wheel for your platform, which is the CUDA build on Linux (used automatically if a compatible GPU and driver are present) and the CPU/MPS build on macOS. To force a specific variant, install `torch` yourself from the [appropriate PyTorch index](https://pytorch.org/get-started/locally/) before installing GraphToolbox.
 
-To unlock the full set of supported convolutions, install the optional PyTorch Geometric extensions that match your PyTorch and platform versions. Replace `${TORCH}` and `${CUDA}` with the appropriate values (e.g. `2.5.1` and `cpu`):
+To unlock the full set of supported convolutions, install the optional PyTorch Geometric extensions that match your PyTorch and platform versions, when a wheel exists for them. Replace `${TORCH}` and `${CUDA}` with the appropriate values (e.g. `2.9.0` and `cpu`):
 
 ```sh
-pip install torch-scatter torch-sparse torch-cluster torch-spline-conv \
+pip install pyg-lib torch-scatter torch-sparse torch-cluster torch-spline-conv \
     -f https://data.pyg.org/whl/torch-${TORCH}+${CUDA}.html
 ```
 
-Without these packages, DynamicEdgeConv, GravNetConv, XConv, PANConv, and SplineConv are unavailable. FusedGATConv additionally requires `dgNN`, which is not available on all platforms.
+Without these packages, DynamicEdgeConv, GravNetConv, XConv, PANConv, and SplineConv are unavailable. With PyTorch Geometric 2.8, PANConv needs `torch-sparse` and the four others need `pyg-lib` 0.6 or later. FusedGATConv additionally requires `dgNN`, which is not available on all platforms.
 
 ## Usage
 
-A GATv2 forecasting the next 48 half-hours of regional load on the DTW graph, reconciled with a national XGBoost forecast:
+A GATv2 forecasting the next 48 half-hours of regional load on the DTW graph, reconciled with a national ridge forecast (`top_level_model="xgb"` uses XGBoost, installed separately):
 
 ```python
 from torch_geometric.nn import GATv2Conv
@@ -101,6 +113,7 @@ from torch_geometric.nn import GATv2Conv
 from graphtoolbox.data import DataClass, GraphDataset
 from graphtoolbox.models import myGNN
 from graphtoolbox.training import Trainer
+from graphtoolbox.utils.reproducibility import set_seed
 
 data_kwargs = {
     "node_var": "Region",                    # one node per region
@@ -120,24 +133,29 @@ data = DataClass(path_train="train.csv", path_test="test.csv",
                  data_kwargs=data_kwargs, folder_config=".")
 common = dict(data=data, dataset_kwargs=dataset_kwargs, out_channels=48,
               graph_folder="../graph_representations")
-train, val, test = GraphDataset.from_splits(**common)   # scalers fitted on the training split
+train, val, test = GraphDataset.from_splits(**common)   # scalers fitted on train
 
+set_seed(0)                              # before the model, which draws the weights
 model = myGNN(in_channels=train.num_node_features, num_layers=2, hidden_channels=64,
-              out_channels=48, conv_class=GATv2Conv)   # any PyG convolution
+              out_channels=48, conv_class=GATv2Conv,   # any PyG convolution
+              heads=4, edge_weight_as_attr=True)       # GATv2 reads the graph weights
 trainer = Trainer(model=model, dataset_train=train, dataset_val=val, dataset_test=test,
                   batch_size=32, model_kwargs={"lr": 1e-3, "num_epochs": 300},
-                  reconcile=True, top_level_model="xgb")
-pred, target, edge_index, edge_weight = trainer.train(patience=30, plot_loss=False)
+                  reconcile=True, top_level_model="ridge")
+pred, target = trainer.train(patience=30)[:2]   # [nodes, time], original units
 trainer.evaluate()
+print(trainer.cost)                      # parameters, epochs, time, memory
 ```
+
+The [documentation](https://eloicampagne.fr/graphtoolbox) covers checkpoints, the comparison of models, reconciliation, streams and aggregation. [`llms.txt`](llms.txt) is a guide for coding assistants, whose examples are run by the test suite.
 
 ## Reproducing the paper
 
-The exact dependency lock, the runners of every table and figure, the cached forecasts, the identity-graph ablation, the multi-seed runs and the interpretability outputs of the paper are documented in [`examples/REPRODUCIBILITY.md`](examples/REPRODUCIBILITY.md). The forecasts of the tables were computed with version 0.3.0, and the interpretability diagnostics, the reconciliations and the daily updates with version 0.3.1. Trained weights are attached to the GitHub release.
+The exact dependency lock, the runners of every table and figure, the cached forecasts, the identity-graph ablation, the multi-seed runs and the interpretability outputs of the paper are documented in [`paper/REPRODUCIBILITY.md`](paper/REPRODUCIBILITY.md). The forecasts of the tables were computed with version 0.3.0, and the interpretability diagnostics, the reconciliations and the daily updates with version 0.3.1. Trained weights are attached to the GitHub release.
 
 ## Contributing
 
-Contributions are welcome! Please fork the repository and submit a pull request.
+Contributions are welcome. [`CONTRIBUTING.md`](CONTRIBUTING.md) explains how to set up the project and what a pull request needs.
 
 Special **thanks** to all contributors of the GraphToolbox project:
 
@@ -161,4 +179,4 @@ If you use the GraphToolbox in your work, please cite the corresponding [preprin
 
 ## License
 
-This project is licensed under the GPL License - see the LICENSE file for details.
+Copyright (C) 2025-2026 Eloi Campagne. GraphToolbox is distributed under the GNU General Public License, version 3 or later. See [`LICENSE`](LICENSE).

@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: If you use GraphToolbox in your work, please cite the preprint below.
+type: software
+title: GraphToolbox
+version: 0.3.5
+license: GPL-3.0-or-later
+repository-code: https://github.com/EDF-Lab/GraphToolbox
+url: https://eloicampagne.fr/graphtoolbox
+authors:
+  - family-names: Campagne
+    given-names: Eloi
+preferred-citation:
+  type: generic
+  title: "GraphToolbox: A Configurable Framework for Controlled Benchmarking of Graph Neural Network Forecasting"
+  authors:
+    - family-names: Campagne
+      given-names: Eloi
+    - family-names: Amara-Ouali
+      given-names: Yvenn
+    - family-names: Goude
+      given-names: Yannig
+    - family-names: Kalogeratos
+      given-names: Argyris
+  year: 2026
+  notes: Preprint
+  identifiers:
+    - type: other
+      value: arXiv:2609.24609
+  url: https://arxiv.org/abs/2609.24609
