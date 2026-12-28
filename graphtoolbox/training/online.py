@@ -23,6 +23,8 @@ import torch
 from sklearn.preprocessing import MinMaxScaler
 from torch_geometric.data import Data
 
+from graphtoolbox.models.gnn import takes_batch
+
 
 __all__ = ["OnlineForecaster", "ReplayEngine"]
 
@@ -96,7 +98,8 @@ class ReplayEngine:
     Parameters
     ----------
     model : torch.nn.Module
-        Model called as ``model(x, edge_index, edge_weight=...)``; updated in place.
+        Model called as ``model(x, edge_index, edge_weight=...)``, and ``batch=...`` if its ``forward`` accepts
+        it; updated in place.
     pool : sequence of torch_geometric.data.Data
         Initial samples (typically the training samples).
     num_nodes : int
@@ -121,6 +124,7 @@ class ReplayEngine:
             device = next(model.parameters()).device
         self.device = torch.device(device)
         self.model = model.to(self.device)
+        self._batch_arg = takes_batch(self.model)
         self.N = int(num_nodes)
         self.batch_size = int(batch_size)
         self.replay_steps = int(replay_steps)
@@ -190,7 +194,9 @@ class ReplayEngine:
         if B not in self._edges:
             self._edges[B] = _block_edges(self.edge_index, self.edge_weight, self.N, B)
         ei, ew = self._edges[B]
-        out = self.model(x.reshape(B * self.N, self.F), ei, edge_weight=ew)
+        # The operators that search neighbours need the sample of each node
+        kw = {"batch": torch.arange(B, device=self.device).repeat_interleave(self.N)} if self._batch_arg else {}
+        out = self.model(x.reshape(B * self.N, self.F), ei, edge_weight=ew, **kw)
         return out.view(B, self.N, -1)
 
     def predict(self, samples: Sequence[Data]) -> np.ndarray:

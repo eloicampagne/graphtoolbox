@@ -678,6 +678,7 @@ class Trainer:
                             batch.x,
                             batch.edge_index,
                             edge_weight=getattr(batch, 'edge_weight', None),
+                            batch=getattr(batch, 'batch', None),
                             mask=getattr(batch, 'mask_y', None),
                             return_attention=True,
                             return_group_outputs=self.return_group_outputs,
@@ -703,6 +704,7 @@ class Trainer:
                                 batch.x,
                                 batch.edge_index,
                                 edge_weight=getattr(batch, 'edge_weight', None),
+                                batch=getattr(batch, 'batch', None),
                                 mask=getattr(batch, 'mask_y', None),
                                 return_attention=True,
                                 return_group_outputs=self.return_group_outputs,
@@ -742,6 +744,7 @@ class Trainer:
                                 batch.x,
                                 batch.edge_index,
                                 edge_weight=getattr(batch, 'edge_weight', None),
+                                batch=getattr(batch, 'batch', None),
                                 mask=getattr(batch, 'mask_y', None),
                                 return_attention=False,
                                 return_group_outputs=False
@@ -753,6 +756,7 @@ class Trainer:
                         batch.x,
                         batch.edge_index,
                         edge_weight=getattr(batch, 'edge_weight', None),
+                        batch=getattr(batch, 'batch', None),
                         mask=getattr(batch, 'mask_y', None),
                         return_attention=False,
                         return_group_outputs=False
@@ -876,6 +880,7 @@ class Trainer:
                         batch.x,
                         batch.edge_index,
                         edge_weight=getattr(batch, 'edge_weight', None),
+                        batch=getattr(batch, 'batch', None),
                         mask=getattr(batch, 'mask_y', None),
                         return_group_outputs=True,
                         return_attention=False
@@ -886,6 +891,7 @@ class Trainer:
                         batch.x,
                         batch.edge_index,
                         edge_weight=getattr(batch, 'edge_weight', None),
+                        batch=getattr(batch, 'batch', None),
                         mask=getattr(batch, 'mask_y', None),
                         return_group_outputs=False,
                         return_attention=False
@@ -994,6 +1000,7 @@ class Trainer:
                 ew = getattr(batch, 'edge_weight', None)
                 y_hat = self.model(batch.x.float(), batch.edge_index,
                                    edge_weight=None if ew is None else ew.float(),
+                                   batch=getattr(batch, 'batch', None),
                                    mask=getattr(batch, 'mask_y', None),
                                    return_group_outputs=False, return_attention=False)
                 outs.append(y_hat.view(batch.num_graphs, N, -1).cpu())
@@ -1140,6 +1147,7 @@ class Trainer:
                     batch.x,
                     batch.edge_index,
                     edge_weight=getattr(batch, 'edge_weight', None),
+                    batch=getattr(batch, 'batch', None),
                     mask=getattr(batch, 'mask_y', None),
                     return_group_outputs=False,
                     return_attention=False

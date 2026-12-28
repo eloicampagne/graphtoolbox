@@ -95,7 +95,8 @@ def additive_ale(model, x_scaled: torch.Tensor, x_raw: np.ndarray, feature_index
         both = torch.cat([x_lo, x_hi], dim=0).reshape(2 * B * N, F).to(device)
         ei = model._repeat_edge_index(edge_index, num_nodes=N, repeats=2 * B, device=device)
         ew = model._repeat_edge_weight(edge_weight, repeats=2 * B, device=device)
-        y = model.group_output(group, both, ei, ew).reshape(2, B, N, out)
+        copies = torch.arange(2 * B, device=device).repeat_interleave(N)
+        y = model.group_output(group, both, ei, ew, copies).reshape(2, B, N, out)
         delta = ((y[1] - y[0]) * weight[None, :, None]).sum(dim=1).cpu().numpy()   # [B, out]
         np.add.at(effect_sum, k - 1, delta)
 

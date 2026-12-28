@@ -134,6 +134,7 @@ def dump_attention_batches(model, dataset, output_dir: str, batch_size: int = 32
         output = model(
             batch.x, batch.edge_index,
             edge_weight=getattr(batch, "edge_weight", None),
+            batch=getattr(batch, "batch", None),
             mask=getattr(batch, "mask_y", None),
             return_attention=True, num_graphs=batch.num_graphs,
         )

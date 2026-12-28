@@ -27,6 +27,12 @@ def _mlp(ch_in, ch_out, hidden=None, act=nn.ReLU, last_act=False):
         layers += [act()]
     return nn.Sequential(*layers)
 
+def takes_batch(model) -> bool:
+    """Whether ``forward`` accepts ``batch``, the graph of each node."""
+    p = signature(model.forward).parameters
+    return "batch" in p or any(q.kind is q.VAR_KEYWORD for q in p.values())
+
+
 def attention_per_graph(edge_index, weights, num_graphs, nodes_per_graph):
     """Match the attention weights of a batch to the edges of each of its graphs.
 
@@ -675,7 +681,7 @@ class GatedMultiConvGNN(nn.Module):
         gate_feats = x[:, self.gate_feat_indices] if self.gate_feat_indices is not None else x
         w = torch.softmax(self.gate(gate_feats), dim=-1)              # [N, K]
         branch_outs = torch.stack(
-            [b(x, edge_index, edge_weight=edge_weight) for b in self.branches],
+            [b(x, edge_index, edge_weight=edge_weight, batch=kwargs.get("batch")) for b in self.branches],
             dim=-1,
         )                                                               # [N, out_channels, K]
         out = (branch_outs * w.unsqueeze(1)).sum(-1)                   # [N, out_channels]
@@ -786,7 +792,7 @@ class AdditiveGraphModel(nn.Module):
             offset += dim
 
     def group_output(self, group: str, x: torch.Tensor, edge_index: torch.Tensor,
-                     edge_weight: "torch.Tensor | None" = None) -> torch.Tensor:
+                     edge_weight: "torch.Tensor | None" = None, batch: "torch.Tensor | None" = None) -> torch.Tensor:
         """
         Output of one feature group, before the average over groups and the bias.
 
@@ -797,10 +803,11 @@ class AdditiveGraphModel(nn.Module):
         :param x: Node features [N, F] (several graphs may be stacked block-diagonally).
         :param edge_index: Edge index [2, E] matching ``x``.
         :param edge_weight: Optional edge weights [E].
+        :param batch: Graph of each node [N], needed by the operators that search neighbours when graphs are stacked.
         :returns: Group output [N, out_channels].
         """
         h = self.encoders[group](x[:, self.group_index_map[group]])
-        y = self.gnn_branch(h, edge_index, edge_weight=edge_weight, return_attention=False)
+        y = self.gnn_branch(h, edge_index, edge_weight=edge_weight, batch=batch, return_attention=False)
         return y.unsqueeze(-1) if y.dim() == 1 else y
 
     @staticmethod
@@ -902,6 +909,7 @@ class AdditiveGraphModel(nn.Module):
 
         N = x.size(0)
         G = self.num_groups
+        batch = kwargs.get("batch")
 
         # Fast, stable path: no attention requested
         if not return_attention:
@@ -918,11 +926,15 @@ class AdditiveGraphModel(nn.Module):
             H_flat = H.reshape(G * N, self.hidden_channels)
             edge_index_big = self._repeat_edge_index(edge_index, num_nodes=N, repeats=G, device=device)
             edge_weight_big = self._repeat_edge_weight(edge_weight, repeats=G, device=device)
+            # One graph per group and per graph of the batch
+            b = torch.zeros(N, dtype=torch.long, device=device) if batch is None else batch.to(device)
+            batch_big = (b + torch.arange(G, device=device)[:, None] * (int(b.max()) + 1)).reshape(-1)
 
             y_flat = self.gnn_branch(
                 H_flat,
                 edge_index_big,
                 edge_weight=edge_weight_big,
+                batch=batch_big,
                 return_attention=False,
             )  # [G*N, out_channels]
 
@@ -957,6 +969,7 @@ class AdditiveGraphModel(nn.Module):
                 h_g,
                 edge_index,
                 edge_weight=edge_weight,
+                batch=batch,
                 return_attention=True,
             )
 

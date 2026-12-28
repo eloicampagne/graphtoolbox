@@ -21,6 +21,7 @@ from graphtoolbox.data.preprocessing import time_steps
 from graphtoolbox.evaluation import diebold_mariano
 from graphtoolbox.models import AdditiveGraphModel, myGNN
 from graphtoolbox.training import Trainer, set_device
+from graphtoolbox.training.online import ReplayEngine
 from graphtoolbox.utils.reproducibility import dataset_fingerprints, save_result, set_seed, stored_result
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -474,6 +475,52 @@ def test_fingerprint_reads_the_date_of_a_graph_change(tmp_path):
         return dataset_fingerprints(samples)["graph"]
     assert len({of(g) for g in ([A, A, B], [A, B, B], [A, B, A], [A, A, A])}) == 4
     assert of([A, A, B]) == of([A, A, B])
+
+
+# Samples of a batch
+def spy(monkeypatch, name):
+    """Record the graph of each node and the number of nodes that a neighbour search receives."""
+    cls, seen = getattr(conv, name), []
+    forward = cls.forward
+
+    def wrapped(self, x, batch=None):
+        seen.append((len(x), None if batch is None else batch.tolist()))
+        return forward(self, x, batch)
+    monkeypatch.setattr(cls, "forward", wrapped)
+    return cls, seen
+
+
+@pytest.mark.parametrize("name", ["DynamicEdgeConv", "GravNetConv"])
+def test_neighbour_search_stays_inside_a_sample(tmp_path, monkeypatch, name):
+    pytest.importorskip("torch_cluster")
+    train, val, test = splits(tmp_path)[2:]
+    cls, seen = spy(monkeypatch, name)
+    set_seed(0)
+    model = myGNN(train.num_node_features, 1, 8, H, conv_class=cls)
+    trainer = Trainer(model, train, val, test, 8, model_kwargs={"lr": 1e-2, "num_epochs": 1}, reconcile=False)
+    trainer.train(force_training=True, saving_directory=str(tmp_path / "w"))
+    one, many = (torch.as_tensor(trainer.predict(test, batch_size=b)) for b in (1, 16))
+    assert torch.allclose(one, many, atol=1e-4)
+    samples = [train[i] for i in range(len(train))]
+    engine = ReplayEngine(model, samples, 3, batch_size=16, replay_steps=1)
+    engine.update()
+    alone = np.concatenate([engine.predict([s]) for s in samples[:5]])
+    assert np.allclose(engine.predict(samples[:5]), alone, atol=1e-5)
+    assert max(n for n, _ in seen) > 3
+    assert all(b == [i // 3 for i in range(n)] for n, b in seen)
+
+
+@pytest.mark.parametrize("name", ["DynamicEdgeConv", "GravNetConv"])
+def test_neighbour_search_stays_inside_a_feature_group(monkeypatch, name):
+    pytest.importorskip("torch_cluster")
+    cls, seen = spy(monkeypatch, name)
+    torch.manual_seed(0)
+    model = AdditiveGraphModel({"a": 2, "b": 3}, num_layers=1, hidden_channels=8, out_channels=2, conv_class=cls).eval()
+    x, ei = torch.randn(6, 5), torch.tensor([[0, 1, 3, 4], [1, 2, 4, 5]])
+    both = model(x, ei, batch=torch.tensor([0, 0, 0, 1, 1, 1]))
+    assert seen[-1] == (12, [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3])
+    alone = torch.cat([model(x[i:i + 3], ei[:, :2]) for i in (0, 3)])
+    assert torch.allclose(both, alone, atol=1e-5)
 
 
 # Stored forecasts

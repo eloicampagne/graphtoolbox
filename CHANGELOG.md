@@ -35,6 +35,11 @@
 - `RollingTrainer(update="retrain")` refits every window. Without `force_training`, windows after the
   second reloaded the previous weights. Overlapping windows no longer put test dates in the training set.
 - `torch` is limited to versions before 2.16, with which PyTorch Geometric 2.8.1 cannot be imported.
+- `DynamicEdgeConv`, `GravNetConv` and `XConv` search the neighbours of a node inside its own sample. `Trainer`,
+  `OnlineForecaster`, `RollingTrainer` and `Optimizer` did not give them the sample of each node, so that they
+  linked the samples of a batch, later dates included. `AdditiveGraphModel` linked its feature groups in the
+  same way. **Models trained with these operators must be trained again.** The test forecasts of
+  `Trainer.train`, computed one sample at a time, did not mix dates.
 - MinT ignores missing validation targets, which counted as zeros in the error variances.
 - `AdditiveGraphModel` averages its groups with `return_attention=True` too, and `GraphDataset` orders the
   features by `feature_groups`, so that each group reads its own columns.

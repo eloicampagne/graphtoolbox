@@ -5,6 +5,7 @@ import inspect
 import warnings
 import optuna
 from graphtoolbox._optional import require
+from graphtoolbox.models.gnn import takes_batch
 from torch_geometric.loader import DataLoader as PyGDataLoader
 from torch_geometric.nn.conv import GATConv
 from tqdm import tqdm
@@ -135,7 +136,8 @@ class Optimizer():
                     print(f"[WARN] NaN detected in batch {i}. Skipping batch.")
                     continue
 
-                out = self.model(batch.x, batch.edge_index, edge_weight=getattr(batch, 'edge_weight', None)).squeeze().view(-1, num_nodes).T
+                kw = {'batch': batch.batch} if takes_batch(self.model) else {}
+                out = self.model(batch.x, batch.edge_index, edge_weight=getattr(batch, 'edge_weight', None), **kw).squeeze().view(-1, num_nodes).T
 
                 y_s = batch.y_scaled.view(-1, num_nodes).T
                 mask = batch.mask_y.view(-1, num_nodes).T
