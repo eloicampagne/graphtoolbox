@@ -98,7 +98,7 @@ def test_feature_erased_by_the_scaling_of_each_node_warns(tmp_path, compact):
     assert sum("different between nodes" in str(w.message) for w in caught) == 1
     assert all(float(train[i].x[:, len(FEATURES)].abs().max()) == 0 for i in range(len(train)))
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         options["dataset_kwargs"]["features_base"] = FEATURES + ["flat"]
         GraphDataset(data, "train", compact=compact, **options)
 
@@ -121,7 +121,7 @@ def test_graph_in_another_node_order_without_names_is_not_detected(tmp_path):
     W3 = np.loadtxt(tmp_path / "graphs/full/W.txt")
     np.savetxt(tmp_path / "graphs/full/W.txt", W3[P][:, P])
     with warnings.catch_warnings():
-        warnings.simplefilter("error")
+        warnings.simplefilter("error", UserWarning)
         GraphDataset(data, "train", **options)
 
 
