@@ -56,6 +56,11 @@
 - `myGNN` warns once when the weights of the graph differ between edges and its convolution ignores them,
   as SAGEConv does, or GATv2Conv without `edge_weight_as_attr=True`. `GraphDataset` warns, instead of
   printing, when the graph file is missing and the identity graph replaces it. No forecast changes.
+- `GraphDataset` compares its nodes with the file `nodes.txt` placed next to `W.txt`, if there is one, and
+  raises a `ValueError` when the order differs. Without this file, a graph whose rows follow another order is
+  read as it is.
+- `GraphDataset` warns when the scaling of each node sets to 0 a feature that differs between nodes only,
+  such as an indicator of the node. No forecast changes.
 - `GraphDataset.from_splits(data, **options)` returns the training, validation and test datasets, with the
   scalers of the training split. The datasets are those of three separate calls, bit for bit.
 - `seed_time_uncertainty` (`graphtoolbox.evaluation`) gives the standard error of a metric averaged over

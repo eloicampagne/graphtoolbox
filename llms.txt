@@ -118,6 +118,8 @@ The package does not enforce these points. They remain the responsibility of who
 - Keep the splits, features, graph, seeds and training settings fixed when comparing convolutions.
 - Build a data-driven graph on the training period, and keep the period with the file. `GraphBuilder` reads the training split only, but a `W.txt` made elsewhere is not checked.
 - A missing `W.txt` is replaced by the identity graph, with a warning: check that the file exists.
+- Rows and columns of `W.txt` follow the node names in sorted order. Write the names in `nodes.txt`, in the same folder, one per line: another order then raises an error. Without that file the order is not checked.
+- Features are scaled node by node, so an indicator of the node becomes 0 everywhere, with a warning. A shared model then cannot tell the nodes apart: append the indicators to `x` after the dataset is built.
 - The target listed as a feature gives a warning, and its lags of 0 or less are refused. Future values of the target under another name (a computed feature, a renamed column) are not detected.
 - The number of CPU threads changes the forecasts even with the same seed. Fix it with `torch.set_num_threads` in a study. It is stored with each checkpoint.
 

@@ -85,6 +85,45 @@ def test_validation_and_test_need_the_training_scalers(tmp_path):
         assert np.array_equal(train.scalers_target[node].data_max_, late.scalers_target[node].data_max_)
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_feature_erased_by_the_scaling_of_each_node_warns(tmp_path, compact):
+    frame = table()
+    frame["is_b"] = (frame.station == "b").astype(float)        # tells the stations apart
+    frame["flat"] = 1.0                                         # tells nothing: no warning
+    data, options, *_ = splits(tmp_path, frame)
+    options["dataset_kwargs"]["features_base"] = FEATURES + ["is_b", "flat"]
+    with pytest.warns(UserWarning, match="different between nodes: is_b. ") as caught:
+        train = GraphDataset(data, "train", compact=compact, **options)
+    assert sum("different between nodes" in str(w.message) for w in caught) == 1
+    assert all(float(train[i].x[:, len(FEATURES)].abs().max()) == 0 for i in range(len(train)))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        options["dataset_kwargs"]["features_base"] = FEATURES + ["flat"]
+        GraphDataset(data, "train", compact=compact, **options)
+
+
+# Graph
+def test_graph_in_another_node_order_is_refused(tmp_path):
+    data, options, train, *_ = splits(tmp_path)
+    names = tmp_path / "graphs/full/nodes.txt"
+    names.write_text("a\nb\nc\n")
+    same = GraphDataset(data, "train", **options)
+    assert torch.equal(same.edge_weight, train.edge_weight) and torch.equal(same[0].x, train[0].x)
+    names.write_text("a\nc\nb\n")
+    with pytest.raises(ValueError, match="do not follow the nodes"):
+        GraphDataset(data, "train", **options)
+
+
+def test_graph_in_another_node_order_without_names_is_not_detected(tmp_path):
+    data, options, *_ = splits(tmp_path)
+    P = [0, 2, 1]
+    W3 = np.loadtxt(tmp_path / "graphs/full/W.txt")
+    np.savetxt(tmp_path / "graphs/full/W.txt", W3[P][:, P])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        GraphDataset(data, "train", **options)
+
+
 # Information available at the forecast origin
 def test_target_among_the_features_warns(tmp_path):
     with pytest.warns(UserWarning, match="Data-leakage"):

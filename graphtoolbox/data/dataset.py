@@ -276,7 +276,9 @@ class GraphDataset:
     **kwargs :
         Additional options such as:
 
-        - ``graph_folder`` (str): path to saved adjacency matrices.
+        - ``graph_folder`` (str): path to saved adjacency matrices. A file ``nodes.txt`` next to
+          ``W.txt``, one node name per line in the order of the rows, is compared with the nodes
+          of the dataset, which are sorted by name.
         - ``adj_matrix`` (str): graph construction algorithm (default: `'space'`).
         - ``get_dummies`` (bool): whether to expand categorical dummy variables.
         - ``compact`` (bool, default False): keep the features of the block-start rows only,
@@ -317,8 +319,8 @@ class GraphDataset:
     ------
     AssertionError
         If expected columns or scalers are missing.
-    FileNotFoundError
-        If the adjacency matrix file is missing.
+    ValueError
+        If ``nodes.txt`` does not list the nodes of the dataset in their order.
 
     Examples
     --------
@@ -500,13 +502,28 @@ class GraphDataset:
                 warnings.warn(colorama.Fore.RED + f"Data-leakage: {feat} is also the target!" + colorama.Style.RESET_ALL)
 
         self.num_node_features = len(self.features)
+        fitted_here = self.period == 'train' and self.scalers_feat is None
         if self.compact:
             self._set_features_compact()
-            return
-        self.X = self.dataframe[self.features].to_numpy()
-        self.X_node = self._get_nodewise(self.features)
-        self._init_feat_scalers()
-        self._normalize_features()
+        else:
+            self.X = self.dataframe[self.features].to_numpy()
+            self.X_node = self._get_nodewise(self.features)
+            self._init_feat_scalers()
+            self._normalize_features()
+        if fitted_here:
+            self._check_erased_features()
+
+    def _check_erased_features(self):
+        """Warn when the scaling of each node erases a feature that differs between nodes only."""
+        low = np.stack([self.scalers_feat[n].data_min_ for n in self.nodes])
+        high = np.stack([self.scalers_feat[n].data_max_ for n in self.nodes])
+        erased = (low == high).all(axis=0) & (low != low[0]).any(axis=0)
+        names = [f for f, e in zip(self.features, erased) if e]
+        if names:
+            shown = ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+            warnings.warn(f"Constant for each node, different between nodes: {shown}. The scaling of each node sets "
+                          "them to 0, so the model cannot use them to tell the nodes apart. To keep them, append them "
+                          "to `x` of each sample after the dataset is built.", UserWarning, stacklevel=2)
 
     def _set_features_compact(self):
         """
@@ -697,12 +714,22 @@ class GraphDataset:
         Notes
         -----
         If the specified adjacency file is missing, warns and uses an identity matrix instead.
+        If ``nodes.txt`` is next to it, the order of the nodes is checked.
         """
         adj_path = os.path.join(self.graph_folder, self.adj_matrix, 'W.txt')
         if not os.path.exists(adj_path):
             warnings.warn(f"No graph file at {adj_path}: the identity graph is used, so no node reads another one.",
                           UserWarning, stacklevel=2)
             return dense_to_sparse(torch.eye(self.num_nodes))
+        names_path = os.path.join(self.graph_folder, self.adj_matrix, 'nodes.txt')
+        if os.path.exists(names_path):
+            with open(names_path, encoding='utf-8') as f:
+                names = [line.strip() for line in f if line.strip()]
+            nodes = [str(n) for n in self.nodes]
+            if names != nodes:
+                raise ValueError(f"The rows of {adj_path} do not follow the nodes of the dataset. "
+                                 f"Graph: {names}. Dataset: {nodes}. Reorder the rows and columns of W.txt, or "
+                                 "correct nodes.txt if only the names differ.")
         # float32, the dtype of training: float64 weights were cast at every batch.
         A = torch.tensor(np.loadtxt(adj_path, delimiter=' ', usecols=range(self.num_nodes)),
                          dtype=torch.float32)
